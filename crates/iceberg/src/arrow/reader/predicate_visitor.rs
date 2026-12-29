@@ -911,7 +911,7 @@ mod tests {
         residual_for_constant_fields,
     };
     use crate::arrow::FieldIdSource;
-    use crate::arrow::reader::projection::build_field_id_map;
+    use crate::arrow::reader::field_ids::resolve_parquet_file;
     use crate::expr::visitors::bound_predicate_visitor::visit;
     use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
     use crate::spec::{
@@ -1015,15 +1015,18 @@ mod tests {
         message_type: &str,
         batch: RecordBatch,
     ) -> Result<BooleanArray, ArrowError> {
-        let bound = predicate.bind(schema, true).unwrap();
+        let bound = predicate.bind(Arc::clone(&schema), true).unwrap();
         let parquet_type = parse_message_type(message_type).expect("parse schema");
         let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
-        let column_map = build_field_id_map(&parquet_schema).unwrap().unwrap();
+        let arrow_schema =
+            Arc::new(parquet::arrow::parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let (_, columns) =
+            resolve_parquet_file(&arrow_schema, &parquet_schema, &schema, None).unwrap();
         let column_indices: Vec<usize> = (0..parquet_schema.num_columns()).collect();
 
         let mut converter = PredicateConverter {
             parquet_schema: &parquet_schema,
-            column_map: &column_map,
+            column_map: &columns.leaves,
             column_indices: &column_indices,
         };
 

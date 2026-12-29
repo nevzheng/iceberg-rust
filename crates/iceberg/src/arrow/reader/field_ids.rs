@@ -28,10 +28,8 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::basic::Repetition;
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType, TypePtr};
 
-use super::pipeline::fields_have_field_ids;
 use super::projection::{
-    coerce_list_layouts, drop_two_level_list_element_ids, find_mapped_field, has_field_ids,
-    is_two_level_list, leaf_count, parquet_field_id,
+    coerce_list_layouts, drop_two_level_list_element_ids, is_two_level_list, parquet_field_id,
 };
 use crate::arrow::int96::coerce_int96_timestamps;
 use crate::error::{Result, invalid_data};
@@ -291,7 +289,7 @@ fn group_fields(ty: &ParquetType) -> &[TypePtr] {
 /// Walks an Arrow schema, together with the Parquet schema it was built from if there is one, and
 /// gives each field its ID. Unchanged fields are shared with the input.
 #[derive(Default)]
-struct IdResolver<'a> {
+pub(super) struct IdResolver<'a> {
     table_schema: Option<&'a Schema>,
     next_leaf: usize,
     leaves: HashMap<i32, usize>,
@@ -300,7 +298,7 @@ struct IdResolver<'a> {
 }
 
 impl IdResolver<'_> {
-    fn resolve(
+    pub(super) fn resolve(
         &mut self,
         fields: &Fields,
         parquet_fields: Option<&[TypePtr]>,
@@ -430,6 +428,9 @@ impl IdResolver<'_> {
             DataType::List(element) => self
                 .element(field, element, parquet, rule)?
                 .map(DataType::List),
+            DataType::FixedSizeList(element, size) => self
+                .element(field, element, parquet, rule)?
+                .map(|element| DataType::FixedSizeList(element, *size)),
             DataType::LargeList(element) => self
                 .element(field, element, parquet, rule)?
                 .map(DataType::LargeList),
@@ -463,7 +464,7 @@ impl IdResolver<'_> {
                     DataType::Map(Arc::new(entries), *sorted)
                 })
             }
-            // `coerce_list_layouts` rewrote the other list types.
+            // `coerce_list_layouts` rewrites list views.
             other if other.is_nested() => return Err(layout_mismatch(field)),
             _ => {
                 self.next_leaf += parquet.map_or(0, |parquet| leaf_count(parquet.ty));
@@ -488,6 +489,55 @@ impl IdResolver<'_> {
         }
         Ok((!Arc::ptr_eq(element, &resolved)).then_some(resolved))
     }
+}
+
+/// Returns whether any Parquet field carries an embedded field ID.
+fn has_field_ids(parquet_schema: &SchemaDescriptor) -> bool {
+    fn has_id(field: &ParquetType) -> bool {
+        field.get_basic_info().has_id()
+            || (!field.is_primitive() && field.get_fields().iter().any(|child| has_id(child)))
+    }
+    has_id(parquet_schema.root_schema())
+}
+
+/// Returns true if any field, at any depth, carries a Parquet field id.
+pub(super) fn fields_have_field_ids(fields: &Fields) -> bool {
+    fields.iter().any(|field| field_has_field_id(field))
+}
+
+fn field_has_field_id(field: &Field) -> bool {
+    if field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY) {
+        return true;
+    }
+    match field.data_type() {
+        DataType::Struct(children) => fields_have_field_ids(children),
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::FixedSizeList(child, _)
+        | DataType::ListView(child)
+        | DataType::LargeListView(child)
+        | DataType::Map(child, _) => field_has_field_id(child),
+        _ => false,
+    }
+}
+
+/// Returns the number of primitive (leaf) columns in a Parquet type, recursing into groups.
+fn leaf_count(ty: &parquet::schema::types::Type) -> usize {
+    if ty.is_primitive() {
+        1
+    } else {
+        ty.get_fields().iter().map(|f| leaf_count(f)).sum()
+    }
+}
+
+/// Returns the first entry in `mapped_fields` that lists `name`.
+fn find_mapped_field<'a>(
+    mapped_fields: impl IntoIterator<Item = &'a MappedField>,
+    name: &str,
+) -> Option<&'a MappedField> {
+    mapped_fields
+        .into_iter()
+        .find(|mapped_field| mapped_field.names().iter().any(|n| n == name))
 }
 
 fn layout_mismatch(field: &Field) -> crate::Error {
@@ -516,7 +566,7 @@ fn with_id(field: &FieldRef, data_type: Option<DataType>, id: Option<i32>) -> Fi
     Arc::new(field)
 }
 
-fn with_fields(schema: &ArrowSchemaRef, fields: Option<Fields>) -> ArrowSchemaRef {
+pub(super) fn with_fields(schema: &ArrowSchemaRef, fields: Option<Fields>) -> ArrowSchemaRef {
     match fields {
         Some(fields) => Arc::new(ArrowSchema::new_with_metadata(
             fields,

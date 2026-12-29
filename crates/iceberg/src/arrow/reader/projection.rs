@@ -16,10 +16,9 @@
 // under the License.
 
 //! Column projection for `ArrowReader`: building the Parquet projection mask
-//! from Iceberg field IDs, and mapping field IDs between Iceberg and Parquet
-//! (including fallback handling for files without embedded IDs).
+//! from Iceberg field IDs, and matching the list layouts Parquet files use.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -32,17 +31,13 @@ use parquet::basic::{ConvertedType, LogicalType, Repetition};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
 use super::field_ids::{FieldIdSource, ResolvedFileSchema, ResolvedParquetColumns};
-use super::pipeline::fields_have_field_ids;
 use super::{ArrowReader, CollectFieldIdVisitor};
 use crate::arrow::schema::validate_variant_storage;
 use crate::arrow::{arrow_schema_to_schema, arrow_type_to_type};
-use crate::error::{Result, invalid_data};
+use crate::error::Result;
 use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
-use crate::spec::{
-    LIST_FIELD_NAME, MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, MappedField, NameMapping,
-    NestedField, PrimitiveType, Schema, Type,
-};
+use crate::spec::{NestedField, PrimitiveType, Schema, Type};
 
 impl ArrowReader {
     /// Returns the ID of every field `predicate` refers to.
@@ -52,23 +47,6 @@ impl ArrowReader {
         };
         visit(&mut collector, predicate)?;
         Ok(collector.field_ids())
-    }
-
-    /// Resolves the field-id-to-leaf-column-index map for a Parquet file
-    #[allow(dead_code)]
-    pub(super) fn resolve_field_id_map(
-        parquet_schema: &SchemaDescriptor,
-        name_mapping: Option<&NameMapping>,
-        use_position_fallback: bool,
-    ) -> Result<HashMap<i32, usize>> {
-        Ok(match build_field_id_map(parquet_schema)? {
-            Some(map) => map,
-            // No embedded field IDs and no name mapping: position-based fallback
-            None if use_position_fallback => build_fallback_field_id_map(parquet_schema),
-            None => name_mapping
-                .map(|mapping| build_field_id_map_from_name_mapping(parquet_schema, mapping))
-                .unwrap_or_default(),
-        })
     }
 
     pub(super) fn get_arrow_projection_mask(
@@ -203,276 +181,6 @@ impl ArrowReader {
         indices.extend(presence);
 
         Ok(ProjectionMask::leaves(parquet_schema, indices))
-    }
-}
-
-/// Returns whether any Parquet field carries an embedded field ID.
-pub(super) fn has_field_ids(parquet_schema: &SchemaDescriptor) -> bool {
-    fn has_id(field: &ParquetType) -> bool {
-        field.get_basic_info().has_id()
-            || (!field.is_primitive() && field.get_fields().iter().any(|child| has_id(child)))
-    }
-    has_id(parquet_schema.root_schema())
-}
-
-/// Build the map of parquet field id to Parquet column index in the schema.
-/// Returns None if the Parquet file doesn't have field IDs embedded (e.g., migrated tables).
-#[allow(dead_code)]
-pub(super) fn build_field_id_map(
-    parquet_schema: &SchemaDescriptor,
-) -> Result<Option<HashMap<i32, usize>>> {
-    let mut column_map = HashMap::new();
-
-    for (idx, field) in parquet_schema.columns().iter().enumerate() {
-        let field_type = field.self_type();
-        match field_type {
-            ParquetType::PrimitiveType { basic_info, .. } => {
-                if basic_info.has_id() {
-                    column_map.insert(basic_info.id(), idx);
-                }
-            }
-            ParquetType::GroupType { .. } => {
-                return Err(invalid_data!(
-                    "Leaf column in schema should be primitive type but got {field_type:?}"
-                ));
-            }
-        };
-    }
-
-    Ok(has_field_ids(parquet_schema).then_some(column_map))
-}
-
-/// Finds the Parquet leaf column index carrying `field_id`, skipping id-less leaves.
-#[allow(dead_code)]
-pub(super) fn find_leaf_by_field_id(
-    parquet_schema: &SchemaDescriptor,
-    field_id: i32,
-) -> Option<usize> {
-    parquet_schema.columns().iter().position(|col| {
-        matches!(
-            col.self_type(),
-            ParquetType::PrimitiveType { basic_info, .. }
-                if basic_info.has_id() && basic_info.id() == field_id
-        )
-    })
-}
-
-/// Build a fallback field ID map for Parquet files without embedded field IDs.
-///
-/// Returns the number of primitive (leaf) columns in a Parquet type, recursing into groups.
-pub(super) fn leaf_count(ty: &parquet::schema::types::Type) -> usize {
-    if ty.is_primitive() {
-        1
-    } else {
-        ty.get_fields().iter().map(|f| leaf_count(f)).sum()
-    }
-}
-
-/// Builds a mapping from fallback field IDs to leaf column indices for Parquet files
-/// without embedded field IDs. Returns entries only for primitive top-level fields.
-///
-/// Must use top-level field positions (not leaf column positions) to stay consistent
-/// with `add_fallback_field_ids_to_arrow_schema`, which assigns ordinal IDs to
-/// top-level Arrow fields. Using leaf positions instead would produce wrong indices
-/// when nested types (struct/list/map) expand into multiple leaf columns.
-///
-/// Mirrors iceberg-java's ParquetSchemaUtil.addFallbackIds() which iterates
-/// fileSchema.getFields() assigning ordinal IDs to top-level fields.
-pub(super) fn build_fallback_field_id_map(
-    parquet_schema: &SchemaDescriptor,
-) -> HashMap<i32, usize> {
-    let mut column_map = HashMap::new();
-    let mut leaf_idx = 0;
-
-    for (top_pos, field) in parquet_schema.root_schema().get_fields().iter().enumerate() {
-        let field_id = (top_pos + 1) as i32;
-        if field.is_primitive() {
-            column_map.insert(field_id, leaf_idx);
-        }
-        leaf_idx += leaf_count(field);
-    }
-
-    column_map
-}
-
-#[allow(dead_code)]
-fn collect_embedded_variant_leaves(
-    parquet_schema: &SchemaDescriptor,
-    variant_ids: &HashSet<i32>,
-    column_map: &mut HashMap<i32, Vec<usize>>,
-) {
-    fn visit(
-        ty: &ParquetType,
-        variant_ids: &HashSet<i32>,
-        leaf_index: &mut usize,
-        column_map: &mut HashMap<i32, Vec<usize>>,
-    ) {
-        let basic_info = ty.get_basic_info();
-        if basic_info.has_id() && variant_ids.contains(&basic_info.id()) {
-            let count = leaf_count(ty);
-            column_map
-                .entry(basic_info.id())
-                .or_default()
-                .extend(*leaf_index..*leaf_index + count);
-            *leaf_index += count;
-            return;
-        }
-        if ty.is_primitive() {
-            *leaf_index += 1;
-            return;
-        }
-        for child in ty.get_fields() {
-            visit(child, variant_ids, leaf_index, column_map);
-        }
-    }
-
-    if variant_ids.is_empty() {
-        return;
-    }
-    let mut leaf_index = 0;
-    for field in parquet_schema.root_schema().get_fields() {
-        visit(field, variant_ids, &mut leaf_index, column_map);
-    }
-}
-
-fn build_field_id_map_from_name_mapping(
-    parquet_schema: &SchemaDescriptor,
-    name_mapping: &NameMapping,
-) -> HashMap<i32, usize> {
-    let mut column_map = HashMap::new();
-    collect_field_ids_from_name_mapping(
-        parquet_schema,
-        name_mapping,
-        &HashSet::new(),
-        &mut |id, idx| {
-            column_map.insert(id, idx);
-        },
-    );
-    column_map
-}
-
-fn collect_field_ids_from_name_mapping(
-    parquet_schema: &SchemaDescriptor,
-    name_mapping: &NameMapping,
-    variant_ids: &HashSet<i32>,
-    record: &mut impl FnMut(i32, usize),
-) {
-    fn visit(
-        ty: &ParquetType,
-        mapped: Option<&MappedField>,
-        list_element: bool,
-        variant_ids: &HashSet<i32>,
-        leaf_index: &mut usize,
-        record: &mut impl FnMut(i32, usize),
-    ) {
-        let Some(mapped) = mapped.filter(|field| field.field_id().is_some()) else {
-            *leaf_index += leaf_count(ty);
-            return;
-        };
-        let child_mapping = |name| find_mapped_field(mapped.fields().iter().map(Arc::as_ref), name);
-        // A repeated field outside a LIST or MAP group is a list of required elements, per
-        // Parquet's backward-compatibility rules for lists.
-        if !list_element
-            && ty.get_basic_info().repetition() == Repetition::REPEATED
-            && !matches!(
-                ty.get_basic_info().converted_type(),
-                ConvertedType::LIST | ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE
-            )
-        {
-            visit(
-                ty,
-                child_mapping(LIST_FIELD_NAME),
-                true,
-                variant_ids,
-                leaf_index,
-                record,
-            );
-            return;
-        }
-        let field_id = mapped.field_id().unwrap();
-        if ty.is_primitive() {
-            record(field_id, *leaf_index);
-            *leaf_index += 1;
-            return;
-        }
-        // A variant group's storage leaves have no entries in NameMapping;
-        // select every leaf under the group.
-        if variant_ids.contains(&field_id) {
-            let count = leaf_count(ty);
-            for idx in *leaf_index..*leaf_index + count {
-                record(field_id, idx);
-            }
-            *leaf_index += count;
-            return;
-        }
-        match ty.get_basic_info().converted_type() {
-            ConvertedType::LIST => {
-                let repeated = &ty.get_fields()[0];
-                // Parquet's backward-compatibility rules, as parquet-rs applies them in
-                // `visit_list`: a repeated primitive, a repeated group with several fields, or an
-                // unannotated one-field group named `array` or `<list>_tuple` whose field isn't
-                // repeated is itself the element. Otherwise its only field is the element.
-                let (element, is_two_level) = if repeated.is_primitive()
-                    || repeated.get_fields().len() != 1
-                    || (repeated.get_basic_info().converted_type() != ConvertedType::LIST
-                        && repeated.get_fields()[0].get_basic_info().repetition()
-                            != Repetition::REPEATED
-                        && (repeated.name() == "array"
-                            || repeated.name() == format!("{}_tuple", ty.name())))
-                {
-                    (repeated, true)
-                } else {
-                    (&repeated.get_fields()[0], false)
-                };
-                visit(
-                    element,
-                    child_mapping(LIST_FIELD_NAME),
-                    is_two_level,
-                    variant_ids,
-                    leaf_index,
-                    record,
-                );
-            }
-            ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE => {
-                let entries = if ty.get_basic_info().repetition() == Repetition::REPEATED {
-                    ty
-                } else {
-                    &ty.get_fields()[0]
-                };
-                for (child, name) in entries
-                    .get_fields()
-                    .iter()
-                    .zip([MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME])
-                {
-                    visit(
-                        child,
-                        child_mapping(name),
-                        false,
-                        variant_ids,
-                        leaf_index,
-                        record,
-                    );
-                }
-            }
-            _ => {
-                for child in ty.get_fields() {
-                    visit(
-                        child,
-                        child_mapping(child.name()),
-                        false,
-                        variant_ids,
-                        leaf_index,
-                        record,
-                    );
-                }
-            }
-        }
-    }
-
-    let mut leaf_index = 0;
-    for field in parquet_schema.root_schema().get_fields() {
-        let mapped = find_mapped_field(name_mapping.fields(), field.name());
-        visit(field, mapped, false, variant_ids, &mut leaf_index, record);
     }
 }
 
@@ -689,124 +397,6 @@ impl PresenceWalk<'_> {
     }
 }
 
-/// Apply name mapping to Arrow schema for Parquet files lacking field IDs.
-///
-/// Assigns Iceberg field IDs based on names at every depth using the name mapping,
-/// enabling correct projection on migrated files (e.g., from Hive/Spark via add_files).
-///
-/// Per Iceberg spec Column Projection rule #2:
-/// "Use schema.name-mapping.default metadata to map field id to columns without field id"
-/// https://iceberg.apache.org/spec/#column-projection
-///
-/// Corresponds to Java's ParquetSchemaUtil.applyNameMapping() and ApplyNameMapping visitor.
-/// The key difference is Java operates on Parquet MessageType, while we operate on Arrow Schema.
-///
-/// # Arguments
-/// * `arrow_schema` - Arrow schema from Parquet file (without field IDs), after
-///   `coerce_list_layouts` has rewritten its list views
-/// * `name_mapping` - Name mapping from table metadata (TableProperties.DEFAULT_NAME_MAPPING)
-///
-/// # Returns
-/// Arrow schema with field IDs assigned based on name mapping
-#[allow(dead_code)]
-pub(super) fn apply_name_mapping_to_arrow_schema(
-    arrow_schema: ArrowSchemaRef,
-    name_mapping: &NameMapping,
-) -> Result<Arc<ArrowSchema>> {
-    debug_assert!(
-        !fields_have_field_ids(arrow_schema.fields()),
-        "Schema already has field IDs - name mapping should not be applied"
-    );
-
-    let mut mapped_fields_by_name = HashMap::with_capacity(name_mapping.fields().len());
-    for mapped_field in name_mapping.fields() {
-        for name in mapped_field.names() {
-            // Preserve the existing first-match behavior for duplicate aliases.
-            mapped_fields_by_name
-                .entry(name.as_str())
-                .or_insert(mapped_field);
-        }
-    }
-
-    let fields_with_mapped_ids = try_map_fields(arrow_schema.fields(), |field| {
-        let mapped_field = mapped_fields_by_name.get(field.name().as_str()).copied();
-        apply_name_mapping_to_field(field, mapped_field)
-    })?;
-
-    Ok(Arc::new(ArrowSchema::new_with_metadata(
-        fields_with_mapped_ids,
-        arrow_schema.metadata().clone(),
-    )))
-}
-
-/// Assigns IDs from `mapped_field` to `field` and its nested fields, as Java's ApplyNameMapping
-/// does. List elements match `element`, and map entries match `key` and `value`. A field
-/// without an entry, or whose entry has no field ID, keeps no ID, and so do its nested fields.
-fn apply_name_mapping_to_field(
-    field: &FieldRef,
-    mapped_field: Option<&MappedField>,
-) -> Result<FieldRef> {
-    let Some((mapped_field, field_id)) =
-        mapped_field.zip(mapped_field.and_then(MappedField::field_id))
-    else {
-        return Ok(Arc::clone(field));
-    };
-    let map_nested = |nested: &FieldRef, name: &str| {
-        let mapped_nested = find_mapped_field(mapped_field.fields().iter().map(Arc::as_ref), name);
-        apply_name_mapping_to_field(nested, mapped_nested)
-    };
-
-    let data_type = match field.data_type() {
-        DataType::Struct(fields) => DataType::Struct(try_map_fields(fields, |nested| {
-            map_nested(nested, nested.name())
-        })?),
-        DataType::List(element) => DataType::List(map_nested(element, LIST_FIELD_NAME)?),
-        DataType::LargeList(element) => DataType::LargeList(map_nested(element, LIST_FIELD_NAME)?),
-        DataType::FixedSizeList(element, size) => {
-            DataType::FixedSizeList(map_nested(element, LIST_FIELD_NAME)?, *size)
-        }
-        // The mapping has no entry for Arrow's entries struct. The shape checks are defensive,
-        // because parquet-rs builds every map as a struct of key and value.
-        DataType::Map(entries, sorted) => {
-            let DataType::Struct(entry_fields) = entries.data_type() else {
-                return Err(invalid_data!(
-                    "Map field `{}` must have struct type",
-                    field.name()
-                ));
-            };
-            let [key, value] = &entry_fields[..] else {
-                return Err(invalid_data!(
-                    "Map field `{}` must have exactly 2 fields, found {}",
-                    field.name(),
-                    entry_fields.len()
-                ));
-            };
-            let entry_fields = Fields::from([
-                map_nested(key, MAP_KEY_FIELD_NAME)?,
-                map_nested(value, MAP_VALUE_FIELD_NAME)?,
-            ]);
-            let entries = entries
-                .as_ref()
-                .clone()
-                .with_data_type(DataType::Struct(entry_fields));
-            DataType::Map(Arc::new(entries), *sorted)
-        }
-        DataType::ListView(_) | DataType::LargeListView(_) => {
-            return Err(invalid_data!(
-                "List view field `{}` must be rewritten to a list before name mapping",
-                field.name()
-            ));
-        }
-        other => other.clone(),
-    };
-
-    let mut field = field.as_ref().clone().with_data_type(data_type);
-    field
-        .metadata_mut()
-        .insert(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string());
-    Ok(Arc::new(field))
-}
-
 /// Returns `arrow_schema` without the field IDs of two-level Parquet list elements, or `None`
 /// if none of them has one.
 ///
@@ -963,28 +553,6 @@ pub(super) fn is_two_level_list(list: &ParquetType, repeated: &ParquetType) -> b
         && (repeated.name() == "array" || repeated.name() == format!("{}_tuple", list.name()))
 }
 
-/// Returns the first entry in `mapped_fields` that lists `name`.
-pub(super) fn find_mapped_field<'a>(
-    mapped_fields: impl IntoIterator<Item = &'a MappedField>,
-    name: &str,
-) -> Option<&'a MappedField> {
-    mapped_fields
-        .into_iter()
-        .find(|mapped_field| mapped_field.names().iter().any(|n| n == name))
-}
-
-/// Maps `fields` into a `Fields` sized up front, which `collect::<Result<_>>()` does not do.
-fn try_map_fields(
-    fields: &Fields,
-    mut map_field: impl FnMut(&FieldRef) -> Result<FieldRef>,
-) -> Result<Fields> {
-    let mut mapped = Vec::with_capacity(fields.len());
-    for field in fields {
-        mapped.push(map_field(field)?);
-    }
-    Ok(Fields::from(mapped))
-}
-
 /// Rewrites file-side Arrow `FixedSizeList` and `ListView` hints to `List`, and `LargeListView`
 /// hints to `LargeList`.
 ///
@@ -1048,41 +616,6 @@ fn coerce_list_layouts_or_share(field: &FieldRef) -> FieldRef {
     coerce_list_layouts_in_field(field).unwrap_or_else(|| Arc::clone(field))
 }
 
-/// Add position-based fallback field IDs to Arrow schema for Parquet files lacking them.
-/// Enables projection on migrated files (e.g., from Hive/Spark).
-///
-/// Why at schema level (not per-batch): Efficiency - avoids repeated schema modification.
-/// Why only top-level: Nested projection uses leaf column indices, not parent struct IDs.
-/// Why 1-indexed: Compatibility with iceberg-java's ParquetSchemaUtil.addFallbackIds().
-#[allow(dead_code)]
-pub(super) fn add_fallback_field_ids_to_arrow_schema(
-    arrow_schema: &ArrowSchemaRef,
-) -> Arc<ArrowSchema> {
-    debug_assert!(
-        !fields_have_field_ids(arrow_schema.fields()),
-        "Schema already has field IDs"
-    );
-
-    let fields_with_fallback_ids: Vec<_> = arrow_schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(pos, field)| {
-            let mut metadata = field.metadata().clone();
-            let field_id = (pos + 1) as i32; // 1-indexed for Java compatibility
-            metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string());
-
-            Field::new(field.name(), field.data_type().clone(), field.is_nullable())
-                .with_metadata(metadata)
-        })
-        .collect();
-
-    Arc::new(ArrowSchema::new_with_metadata(
-        fields_with_fallback_ids,
-        arrow_schema.metadata().clone(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1103,7 +636,7 @@ mod tests {
     use parquet_variant_compute::{VariantArray, cast_to_variant, json_to_variant, shred_variant};
     use tempfile::TempDir;
 
-    use super::super::field_ids::resolve_parquet_file;
+    use super::super::field_ids::{FieldIdSource, IdResolver, resolve_parquet_file, with_fields};
     use super::{drop_two_level_list_element_ids, parquet_field_id};
     use crate::arrow::{ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
     use crate::expr::{Bind, Reference};
@@ -1132,6 +665,42 @@ mod tests {
             &file_schema,
             &columns,
         )
+    }
+
+    /// Returns `arrow_schema` with the IDs that `name_mapping` gives it.
+    fn name_mapped_schema(
+        arrow_schema: &Arc<ArrowSchema>,
+        name_mapping: &NameMapping,
+    ) -> Arc<ArrowSchema> {
+        let fields = IdResolver::default()
+            .resolve(
+                arrow_schema.fields(),
+                None,
+                FieldIdSource::NameMapping,
+                Some(name_mapping),
+            )
+            .unwrap();
+        with_fields(arrow_schema, fields)
+    }
+
+    /// Returns the leaf column of each field ID that `name_mapping` gives the file.
+    fn name_mapped_leaves(
+        arrow_schema: &Arc<ArrowSchema>,
+        parquet_schema: &SchemaDescriptor,
+        name_mapping: &NameMapping,
+    ) -> HashMap<i32, usize> {
+        let (_, columns) = resolve_parquet_file(
+            arrow_schema,
+            parquet_schema,
+            &empty_schema(),
+            Some(name_mapping),
+        )
+        .unwrap();
+        columns.leaves
+    }
+
+    fn empty_schema() -> Schema {
+        Schema::builder().build().unwrap()
     }
 
     #[tokio::test]
@@ -1252,10 +821,11 @@ mod tests {
         let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(
             "message schema { optional group data = 42 { optional int32 value; } optional int32 other; }",
         ).unwrap()));
-        assert_eq!(
-            super::build_field_id_map(&parquet_schema).unwrap(),
-            Some(HashMap::new())
-        );
+        let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let (file_schema, columns) =
+            resolve_parquet_file(&arrow_schema, &parquet_schema, &empty_schema(), None).unwrap();
+        assert_eq!(file_schema.id_source, FieldIdSource::Embedded);
+        assert_eq!(columns.leaves, HashMap::new());
     }
 
     #[test]
@@ -1300,16 +870,12 @@ mod tests {
             ));
             let expected = HashMap::from([(2, 0), (3, 1), (4, 2)]);
             assert_eq!(
-                super::build_field_id_map_from_name_mapping(&parquet_schema, &mapping),
-                expected,
-                "{map}"
-            );
-            assert_eq!(
                 resolve_parquet_file(&arrow_schema, &parquet_schema, &schema, Some(&mapping))
                     .unwrap()
                     .1
                     .leaves,
-                expected
+                expected,
+                "{map}"
             );
             assert_eq!(
                 projection_mask(
@@ -1464,14 +1030,12 @@ mod tests {
                 MappedField::new(Some(4), vec!["name".to_string()], vec![]),
             ]);
 
-            let mapped =
-                super::apply_name_mapping_to_arrow_schema(arrow_schema.clone(), &name_mapping)
-                    .unwrap();
+            let mapped = name_mapped_schema(&arrow_schema, &name_mapping);
             let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
                 .convert(&arrow_schema)
                 .unwrap();
             assert_eq!(
-                super::build_field_id_map_from_name_mapping(&parquet_schema, &name_mapping),
+                name_mapped_leaves(&arrow_schema, &parquet_schema, &name_mapping),
                 first_id
                     .map(|id| HashMap::from([(id, 0)]))
                     .unwrap_or_default()
@@ -1635,7 +1199,7 @@ mod tests {
                 let mapped_schema = if embedded_ids {
                     file_arrow_schema
                 } else {
-                    super::apply_name_mapping_to_arrow_schema(file_arrow_schema, &mapping).unwrap()
+                    name_mapped_schema(&file_arrow_schema, &mapping)
                 };
                 assert_eq!(
                     projection_mask(
@@ -1746,8 +1310,9 @@ mod tests {
                 ))
                 .unwrap(),
             ));
+            let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
             assert_eq!(
-                super::build_field_id_map_from_name_mapping(&parquet_schema, &mapping),
+                name_mapped_leaves(&arrow_schema, &parquet_schema, &mapping),
                 expected,
                 "{list}"
             );
@@ -2490,8 +2055,7 @@ message schema {
                 vec![],
             )])]),
         ]);
-        let arrow_schema =
-            super::apply_name_mapping_to_arrow_schema(arrow_schema, &mapping).unwrap();
+        let arrow_schema = name_mapped_schema(&arrow_schema, &mapping);
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![
@@ -3187,7 +2751,6 @@ message schema {
     fn test_apply_name_mapping_to_nested_arrow_types() {
         use arrow_schema::Fields;
 
-        use super::apply_name_mapping_to_arrow_schema;
         use crate::arrow::arrow_schema_to_schema;
 
         let field = |name: &str, data_type| Field::new(name, data_type, true);
@@ -3231,13 +2794,12 @@ message schema {
             ]),
         ]);
 
-        let mapped =
-            apply_name_mapping_to_arrow_schema(arrow_schema.clone(), &name_mapping).unwrap();
+        let mapped = name_mapped_schema(&arrow_schema, &name_mapping);
         let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
             .convert(&arrow_schema)
             .unwrap();
         assert_eq!(
-            super::build_field_id_map_from_name_mapping(&parquet_schema, &name_mapping),
+            name_mapped_leaves(&arrow_schema, &parquet_schema, &name_mapping),
             HashMap::from([(1, 0), (3, 1), (5, 2), (7, 3), (10, 4), (12, 5), (13, 6)])
         );
 
@@ -3278,8 +2840,6 @@ message schema {
     fn test_apply_name_mapping_skips_unmapped_fields() {
         use arrow_schema::Fields;
 
-        use super::{apply_name_mapping_to_arrow_schema, build_field_id_map_from_name_mapping};
-
         let int = |name: &str| Field::new(name, DataType::Int32, true);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             Field::new(
@@ -3296,8 +2856,7 @@ message schema {
             entry(None, "t", vec![entry(Some(3), "c", vec![])]),
         ]);
 
-        let mapped =
-            apply_name_mapping_to_arrow_schema(arrow_schema.clone(), &name_mapping).unwrap();
+        let mapped = name_mapped_schema(&arrow_schema, &name_mapping);
         assert!(
             mapped
                 .field(0)
@@ -3310,7 +2869,7 @@ message schema {
 
         // Only `s.a`, leaf 0, resolves to an ID.
         assert_eq!(
-            build_field_id_map_from_name_mapping(&parquet_schema, &name_mapping),
+            name_mapped_leaves(&arrow_schema, &parquet_schema, &name_mapping),
             HashMap::from([(2, 0)])
         );
     }
@@ -6738,7 +6297,7 @@ message schema {
             )])]),
         ]);
         let file_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
-        let mapped = super::apply_name_mapping_to_arrow_schema(file_schema, &mapping).unwrap();
+        let mapped = name_mapped_schema(&file_schema, &mapping);
 
         let stripped = drop_two_level_list_element_ids(&mapped, &parquet_schema).unwrap();
 
@@ -6757,7 +6316,7 @@ message schema {
             |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
         let mapping = NameMapping::new(vec![entry(1, "l", vec![entry(2, "element", vec![])])]);
         let file_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
-        let mapped = super::apply_name_mapping_to_arrow_schema(file_schema, &mapping).unwrap();
+        let mapped = name_mapped_schema(&file_schema, &mapping);
 
         assert!(drop_two_level_list_element_ids(&mapped, &parquet_schema).is_none());
     }

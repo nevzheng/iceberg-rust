@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use arrow_schema::{DataType, Field, Fields, SchemaRef as ArrowSchemaRef};
+use arrow_schema::{DataType, Field, SchemaRef as ArrowSchemaRef};
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::{
     ArrowPredicate, ArrowReaderMetadata, ArrowReaderOptions, RowFilter,
@@ -60,27 +60,6 @@ use crate::runtime::Runtime;
 use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
 use crate::spec::{Datum, PartitionSpec, Struct};
 use crate::{Error, ErrorKind};
-
-/// Returns true if any field, at any depth, carries a Parquet field id.
-pub(super) fn fields_have_field_ids(fields: &Fields) -> bool {
-    fields.iter().any(|field| field_has_field_id(field))
-}
-
-fn field_has_field_id(field: &Field) -> bool {
-    if field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY) {
-        return true;
-    }
-    match field.data_type() {
-        DataType::Struct(children) => fields_have_field_ids(children),
-        DataType::List(child)
-        | DataType::LargeList(child)
-        | DataType::FixedSizeList(child, _)
-        | DataType::ListView(child)
-        | DataType::LargeListView(child)
-        | DataType::Map(child, _) => field_has_field_id(child),
-        _ => false,
-    }
-}
 
 impl ArrowReader {
     /// Take a stream of FileScanTasks and reads all the files.
@@ -223,7 +202,6 @@ impl FileScanTaskReader {
             task.name_mapping().map(Arc::as_ref),
         )?;
         let columns = Arc::new(columns);
-        let use_position_fallback = file_schema.id_source == FieldIdSource::Position;
         // The table metadata columns are only recognized by embedded IDs.
         let embedded_leaf = |field_id: i32| {
             (file_schema.id_source == FieldIdSource::Embedded)
@@ -299,11 +277,11 @@ impl FileScanTaskReader {
 
         // A column named `_row_id` that carries no embedded field id, in a file that DOES
         // use embedded ids -- an unthreadable physically-stored `_row_id`, rejected below.
-        // Gated on `!use_position_fallback`: under positional fallback every column lacks an
+        // Files read by position are left out: there every column lacks an
         // embedded id and synthetic ids are assigned by position, so a user column that
         // happens to be named `_row_id` is real data, not a reserved metadata column.
         let row_id_present_by_name_only = project_row_id
-            && !use_position_fallback
+            && file_schema.id_source != FieldIdSource::Position
             && phys_row_id_leaf.is_none()
             && record_batch_stream_builder
                 .schema()
@@ -5216,7 +5194,7 @@ mod tests {
 
     #[test]
     fn test_fields_have_field_ids_at_any_depth() {
-        use super::fields_have_field_ids;
+        use super::super::field_ids::fields_have_field_ids;
 
         let with_id = |name: &str, data_type: DataType| {
             Field::new(name, data_type, true).with_metadata(HashMap::from([(
