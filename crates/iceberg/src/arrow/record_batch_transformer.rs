@@ -39,8 +39,8 @@ use crate::arrow::schema::{
 };
 use crate::arrow::value::{create_primitive_array_repeated, create_primitive_array_single_element};
 use crate::arrow::{
-    datum_to_arrow_type_with_ree, primitive_type_to_arrow_type_with_ree, schema_to_arrow_schema,
-    type_to_arrow_type,
+    FieldIdSource, FieldValue, datum_to_arrow_type_with_ree, field_value,
+    primitive_type_to_arrow_type_with_ree, schema_to_arrow_schema, type_to_arrow_type,
 };
 use crate::error::invalid_data;
 use crate::metadata_columns::{
@@ -232,6 +232,36 @@ pub(crate) enum PromotePlan {
     },
 }
 
+/// What decides where a field's values come from, besides the file's own columns.
+#[derive(Clone, Copy)]
+struct FieldSources<'a> {
+    snapshot_schema: &'a IcebergSchema,
+    constant_fields: &'a HashMap<i32, ColumnConstant>,
+    id_source: FieldIdSource,
+}
+
+impl<'a> FieldSources<'a> {
+    /// The identity partition value of `field_id`, a field of the table schema.
+    fn partition_value(&self, field_id: i32) -> Option<&'a Datum> {
+        match self.constant_fields.get(&field_id) {
+            Some(ColumnConstant::Scalar(datum)) if get_metadata_field(field_id).is_err() => {
+                Some(datum)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a partition value can replace a column that the file stores, so that a column
+    /// can't be passed through just because its type matches.
+    fn may_replace_stored_column(&self) -> bool {
+        self.id_source != FieldIdSource::Embedded
+            && self
+                .constant_fields
+                .keys()
+                .any(|field_id| self.partition_value(*field_id).is_some())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ChildPlan {
     FromSource {
@@ -246,21 +276,11 @@ pub(crate) enum ChildPlan {
 
 impl PromotePlan {
     /// Plans one field, dispatching on the target field so a variant is seen by its extension.
-    fn build_field(
-        source: &Field,
-        target: &Field,
-        snapshot_schema: &IcebergSchema,
-        constant_fields: &HashMap<i32, ColumnConstant>,
-    ) -> Result<Self> {
+    fn build_field(source: &Field, target: &Field, sources: FieldSources) -> Result<Self> {
         if is_variant_field(target) {
             return Self::build_variant(source, target);
         }
-        Self::build(
-            source.data_type(),
-            target.data_type(),
-            snapshot_schema,
-            constant_fields,
-        )
+        Self::build(source.data_type(), target.data_type(), sources)
     }
 
     /// Checks the storage as projection does. A variant's `metadata` and `value` carry no field
@@ -322,25 +342,15 @@ impl PromotePlan {
         }
     }
 
-    fn build(
-        source: &DataType,
-        target: &DataType,
-        snapshot_schema: &IcebergSchema,
-        constant_fields: &HashMap<i32, ColumnConstant>,
-    ) -> Result<Self> {
-        if source == target {
+    fn build(source: &DataType, target: &DataType, sources: FieldSources) -> Result<Self> {
+        if source == target && !(source.is_nested() && sources.may_replace_stored_column()) {
             return Ok(PromotePlan::PassThrough);
         }
         match (source, target) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 Ok(Self::new_struct(
                     target_fields.clone(),
-                    Self::build_struct_children(
-                        source_fields,
-                        target_fields,
-                        snapshot_schema,
-                        constant_fields,
-                    )?,
+                    Self::build_struct_children(source_fields, target_fields, sources)?,
                 ))
             }
             // A file's Arrow schema hint can give either offset width; `apply` converts it.
@@ -349,12 +359,7 @@ impl PromotePlan {
                 DataType::List(source_field) | DataType::LargeList(source_field),
                 DataType::List(target_field),
             ) => Ok(PromotePlan::List {
-                element: Box::new(Self::build_field(
-                    source_field,
-                    target_field,
-                    snapshot_schema,
-                    constant_fields,
-                )?),
+                element: Box::new(Self::build_field(source_field, target_field, sources)?),
                 field: target_field.clone(),
             }),
             (DataType::Map(source_entries, _), DataType::Map(target_entries, sorted)) => {
@@ -374,8 +379,7 @@ impl PromotePlan {
                                         plan: Self::build_field(
                                             source_field,
                                             target_field,
-                                            snapshot_schema,
-                                            constant_fields,
+                                            sources,
                                         )?,
                                     })
                                 })
@@ -410,8 +414,7 @@ impl PromotePlan {
     fn build_struct_children(
         source_fields: &Fields,
         target_fields: &Fields,
-        snapshot_schema: &IcebergSchema,
-        constant_fields: &HashMap<i32, ColumnConstant>,
+        sources: FieldSources,
     ) -> Result<Vec<ChildPlan>> {
         let mut source_by_id = HashMap::with_capacity(source_fields.len());
         for (idx, field) in source_fields.iter().enumerate() {
@@ -433,50 +436,46 @@ impl PromotePlan {
             .iter()
             .map(|target_field| {
                 let field_id = try_get_field_id_from_metadata(target_field)?;
-                match field_id.and_then(|id| source_by_id.get(&id).copied()) {
-                    Some(source_index) => Ok(ChildPlan::FromSource {
+                let iceberg_field = field_id.and_then(|id| sources.snapshot_schema.field_by_id(id));
+                let source_index = field_id.and_then(|id| source_by_id.get(&id).copied());
+                let constant = |value| ChildPlan::Add {
+                    target_type: target_field.data_type().clone(),
+                    value,
+                };
+                let value = field_value(
+                    sources.id_source,
+                    source_index,
+                    field_id.and_then(|id| sources.partition_value(id)),
+                    iceberg_field.and_then(|f| f.initial_default.as_ref()),
+                );
+                match value {
+                    FieldValue::Partition(datum) => {
+                        Ok(constant(Some(datum.literal().clone())))
+                    }
+                    FieldValue::File(source_index) => Ok(ChildPlan::FromSource {
                         plan: Self::build_field(
                             &source_fields[source_index],
                             target_field,
-                            snapshot_schema,
-                            constant_fields,
+                            sources,
                         )?,
                         source_index,
                     }),
-                    None => {
-                        // Identity partition constants apply inside structs too. A missing
-                        // child uses that value before initial-default (#3261) or null.
-                        if let Some(ColumnConstant::Scalar(datum)) =
-                            field_id.and_then(|id| constant_fields.get(&id))
-                        {
-                            return Ok(ChildPlan::Add {
-                                target_type: target_field.data_type().clone(),
-                                value: Some(datum.literal().clone()),
-                            });
-                        }
-                        // Missing nested fields are null-filled. Applying an
-                        // initial-default here is not implemented yet (#3261).
-                        let iceberg_field =
-                            field_id.and_then(|id| snapshot_schema.field_by_id(id));
-                        if iceberg_field.is_some_and(|f| f.initial_default.is_some()) {
-                            return Err(Error::new(
-                                ErrorKind::FeatureUnsupported,
-                                format!(
-                                    "initial-default of nested field {} is not supported, see https://github.com/apache/iceberg-rust/issues/3261",
-                                    target_field.name()
-                                ),
-                            ));
-                        }
+                    // Applying an initial-default here is not implemented yet (#3261).
+                    FieldValue::InitialDefault(_) => Err(Error::new(
+                        ErrorKind::FeatureUnsupported,
+                        format!(
+                            "initial-default of nested field {} is not supported, see https://github.com/apache/iceberg-rust/issues/3261",
+                            target_field.name()
+                        ),
+                    )),
+                    FieldValue::Null => {
                         if iceberg_field.map_or(!target_field.is_nullable(), |f| f.required) {
                             return Err(invalid_data!(
                                 "required nested field {} is absent from the data file and has no initial-default",
                                 target_field.name()
                             ));
                         }
-                        Ok(ChildPlan::Add {
-                            target_type: target_field.data_type().clone(),
-                            value: None,
-                        })
+                        Ok(constant(None))
                     }
                 }
             })
@@ -670,6 +669,7 @@ pub(crate) struct RecordBatchTransformerBuilder {
     projected_iceberg_field_ids: Vec<i32>,
     constant_fields: HashMap<i32, ColumnConstant>,
     virtual_fields: HashSet<i32>,
+    id_source: FieldIdSource,
 }
 
 /// How a metadata (or identity-partition) column's values are supplied.
@@ -741,6 +741,7 @@ impl RecordBatchTransformerBuilder {
             projected_iceberg_field_ids: projected_iceberg_field_ids.to_vec(),
             constant_fields: HashMap::new(),
             virtual_fields: HashSet::new(),
+            id_source: FieldIdSource::Embedded,
         }
     }
 
@@ -796,11 +797,14 @@ impl RecordBatchTransformerBuilder {
     /// Both partition_spec and partition_data must be provided together since the spec defines
     /// which fields are identity-partitioned, and the data provides their constant values.
     /// This method computes the partition constants and merges them into constant_fields.
+    /// `id_source` is the file's, and decides whether they replace columns that the file stores.
     pub(crate) fn with_partition(
         mut self,
         partition_spec: Arc<PartitionSpec>,
         partition_data: Struct,
+        id_source: FieldIdSource,
     ) -> Result<Self> {
+        self.id_source = id_source;
         let partition_constants =
             constants_map(&partition_spec, &partition_data, &self.snapshot_schema)?;
 
@@ -834,6 +838,7 @@ impl RecordBatchTransformerBuilder {
             projected_iceberg_field_ids: self.projected_iceberg_field_ids,
             constant_fields: self.constant_fields,
             virtual_fields: self.virtual_fields,
+            id_source: self.id_source,
             batch_transform: None,
         }
     }
@@ -881,6 +886,9 @@ pub(crate) struct RecordBatchTransformer {
     // Iceberg projection rules (name mapping / initial-default / null)
     virtual_fields: HashSet<i32>,
 
+    // Decides whether identity partition values replace columns that the file stores.
+    id_source: FieldIdSource,
+
     // BatchTransform gets lazily constructed based on the schema of
     // the first RecordBatch we receive from the file
     batch_transform: Option<BatchTransform>,
@@ -923,9 +931,12 @@ impl RecordBatchTransformer {
             None => {
                 self.batch_transform = Some(Self::generate_batch_transform(
                     record_batch.schema_ref(),
-                    self.snapshot_schema.as_ref(),
+                    FieldSources {
+                        snapshot_schema: self.snapshot_schema.as_ref(),
+                        constant_fields: &self.constant_fields,
+                        id_source: self.id_source,
+                    },
                     &self.projected_iceberg_field_ids,
-                    &self.constant_fields,
                     &self.virtual_fields,
                 )?);
 
@@ -943,11 +954,15 @@ impl RecordBatchTransformer {
     // the resulting RecordBatches.
     fn generate_batch_transform(
         source_schema: &ArrowSchemaRef,
-        snapshot_schema: &IcebergSchema,
+        sources: FieldSources,
         projected_iceberg_field_ids: &[i32],
-        constant_fields: &HashMap<i32, ColumnConstant>,
         virtual_fields: &HashSet<i32>,
     ) -> Result<BatchTransform> {
+        let FieldSources {
+            snapshot_schema,
+            constant_fields,
+            ..
+        } = sources;
         let mapped_unprojected_arrow_schema = Arc::new(schema_to_arrow_schema(snapshot_schema)?);
         let field_id_to_mapped_schema_map =
             Self::build_field_id_to_arrow_schema_map(&mapped_unprojected_arrow_schema)?;
@@ -1047,7 +1062,12 @@ impl RecordBatchTransformer {
 
         let target_schema = Arc::new(ArrowSchema::new(fields?));
 
-        match Self::compare_schemas(source_schema, &target_schema) {
+        let comparison = if sources.may_replace_stored_column() {
+            SchemaComparison::Different
+        } else {
+            Self::compare_schemas(source_schema, &target_schema)
+        };
+        match comparison {
             SchemaComparison::Equivalent => Ok(
                 match Self::with_variant_extensions(source_schema, &target_schema) {
                     Some(target_schema) => BatchTransform::ModifySchema { target_schema },
@@ -1058,10 +1078,9 @@ impl RecordBatchTransformer {
             SchemaComparison::Different => Ok(BatchTransform::Modify {
                 operations: Self::generate_transform_operations(
                     source_schema,
-                    snapshot_schema,
+                    sources,
                     projected_iceberg_field_ids,
                     field_id_to_mapped_schema_map,
-                    constant_fields,
                     virtual_fields,
                 )?,
                 target_schema,
@@ -1155,10 +1174,9 @@ impl RecordBatchTransformer {
 
     fn generate_transform_operations(
         source_schema: &ArrowSchemaRef,
-        snapshot_schema: &IcebergSchema,
+        sources: FieldSources,
         projected_iceberg_field_ids: &[i32],
         field_id_to_mapped_schema_map: HashMap<i32, (FieldRef, usize)>,
-        constant_fields: &HashMap<i32, ColumnConstant>,
         virtual_fields: &HashSet<i32>,
     ) -> Result<Vec<ColumnSource>> {
         let field_id_to_source_schema_map =
@@ -1167,7 +1185,7 @@ impl RecordBatchTransformer {
         projected_iceberg_field_ids
             .iter()
             .map(|field_id| {
-                match constant_fields.get(field_id) {
+                match sources.constant_fields.get(field_id) {
                     Some(ColumnConstant::Struct(pc))
                         if *field_id == RESERVED_FIELD_ID_PARTITION =>
                     {
@@ -1189,42 +1207,16 @@ impl RecordBatchTransformer {
                             ),
                         ));
                     }
-                    Some(ColumnConstant::Scalar(datum)) => {
-                        // Metadata/virtual fields (like _file, _spec_id) never exist in the
-                        // data file, so they always use their pre-computed constant value.
-                        //
-                        // For identity-partitioned fields, the Iceberg spec's "Column
-                        // Projection" rules only apply to "field ids which are not present in
-                        // a data file". When the column IS present in the Parquet file, it
-                        // must be read from the file; the partition metadata constant is only
-                        // a fallback for when the column is absent (e.g. add_files).
-                        let is_metadata = get_metadata_field(*field_id).is_ok();
-                        let present_in_file =
-                            field_id_to_source_schema_map.contains_key(field_id);
-
-                        if is_metadata || !present_in_file {
-                            let arrow_type = if is_metadata {
-                                datum_to_arrow_type_with_ree(datum)
-                            } else {
-                                field_id_to_mapped_schema_map
-                                    .get(field_id)
-                                    .ok_or(Error::new(
-                                        ErrorKind::Unexpected,
-                                        "could not find field in schema",
-                                    ))?
-                                    .0
-                                    .data_type()
-                                    .clone()
-                            };
-
-                            return Ok(ColumnSource::ConstantLookup {
-                                field_id: *field_id,
-                                target_type: arrow_type,
-                            });
-                        }
-                        // Identity partition field present in the file -- fall through
-                        // to read from the file instead of using the constant.
+                    // Metadata/virtual fields (like _file, _spec_id) never exist in the data
+                    // file, so they always use their pre-computed constant value.
+                    Some(ColumnConstant::Scalar(datum)) if get_metadata_field(*field_id).is_ok() => {
+                        return Ok(ColumnSource::ConstantLookup {
+                            field_id: *field_id,
+                            target_type: datum_to_arrow_type_with_ree(datum),
+                        });
                     }
+                    // `field_value` decides below whether an identity partition value applies.
+                    Some(ColumnConstant::Scalar(_)) => {}
                     Some(ColumnConstant::Null(arrow_type)) => {
                         return Ok(ColumnSource::ConstantLookup {
                             field_id: *field_id,
@@ -1273,91 +1265,72 @@ impl RecordBatchTransformer {
                         ))?;
                 let target_type = target_field.data_type();
 
-                let iceberg_field = snapshot_schema.field_by_id(*field_id).ok_or(Error::new(
+                let iceberg_field = sources.snapshot_schema.field_by_id(*field_id).ok_or(Error::new(
                     ErrorKind::Unexpected,
                     "Field not found in snapshot schema",
                 ))?;
 
-                // Iceberg spec's "Column Projection" rules (https://iceberg.apache.org/spec/#column-projection).
-                // For fields "not present" in data files:
-                // 1. Use partition metadata (identity transforms only)
-                // 2. Use name mapping
-                // 3. Use initial_default
-                // 4. Return null
-                //
-                // Why check partition constants before Parquet field IDs (Java: BaseParquetReaders.java:299):
-                // In add_files scenarios, partition columns may exist in BOTH Parquet AND partition metadata.
-                // Partition metadata is authoritative - it defines which partition this file belongs to.
-
-                // Field ID resolution now happens in ArrowReader via:
-                // 1. Embedded field IDs (ParquetSchemaUtil.hasIds() = true) - trust them
-                // 2. Name mapping (ParquetSchemaUtil.applyNameMapping()) - applied upfront
-                // 3. Position-based fallback (ParquetSchemaUtil.addFallbackIds()) - applied upfront
-                //
-                // At this point, all field IDs in the source schema are trustworthy.
-                // No conflict detection needed - schema resolution happened in reader.rs.
-                //
-                // Apply spec's fallback steps for "not present" fields.
-                // Rule #1 (constants) is handled at the beginning of this function
-                let column_source = if let Some((source_field, source_index)) =
-                    field_id_to_source_schema_map.get(field_id)
-                {
-                    match PromotePlan::build_field(
-                        source_field,
-                        target_field,
-                        snapshot_schema,
-                        constant_fields,
-                    )? {
-                        PromotePlan::PassThrough => ColumnSource::PassThrough {
-                            source_index: *source_index,
-                        },
-                        plan => ColumnSource::Promote {
-                            plan,
-                            source_index: *source_index,
-                        },
+                let value = field_value(
+                    sources.id_source,
+                    field_id_to_source_schema_map.get(field_id),
+                    sources.partition_value(*field_id),
+                    iceberg_field.initial_default.as_ref(),
+                );
+                Ok(match value {
+                    FieldValue::Partition(_) => ColumnSource::ConstantLookup {
+                        field_id: *field_id,
+                        target_type: target_type.clone(),
+                    },
+                    FieldValue::File((source_field, source_index)) => {
+                        match PromotePlan::build_field(source_field, target_field, sources)? {
+                            PromotePlan::PassThrough => ColumnSource::PassThrough {
+                                source_index: *source_index,
+                            },
+                            plan => ColumnSource::Promote {
+                                plan,
+                                source_index: *source_index,
+                            },
+                        }
                     }
-                } else {
-                    // Rules #2, #3 and #4:
-                    // Rule #2 (name mapping) was already applied in reader.rs if needed.
-                    // If field_id is still not found, the column doesn't exist in the Parquet file.
-                    // Fall through to rule #3 (initial_default) or rule #4 (null).
-                    //
+                    FieldValue::InitialDefault(Literal::Primitive(default)) => {
+                        ColumnSource::Add {
+                            value: Some(default.clone()),
+                            target_type: target_type.clone(),
+                        }
+                    }
+                    // TODO: Support the spec-defined non-null struct initial default `{}` by
+                    // creating a non-null struct and applying each child's initial default.
+                    // Tracked in https://github.com/apache/iceberg-rust/issues/3261.
+                    FieldValue::InitialDefault(_) => {
+                        return Err(Error::new(
+                            ErrorKind::FeatureUnsupported,
+                            format!(
+                                "Cannot read field {} that is absent from the data file: \
+                                 applying a non-primitive initial-default for {} is not yet \
+                                 supported",
+                                iceberg_field.name, iceberg_field.field_type
+                            ),
+                        ));
+                    }
                     // Per the spec's "Default values", null is only a valid default for an
                     // optional field. A required field that is absent with no initial-default
                     // therefore has no valid value and must error, rather than producing a null
                     // column that violates the field's required constraint. This matches
                     // Iceberg-Java's Parquet readers (BaseParquetReaders / SparkParquetReaders),
                     // which raise "Missing required field: <name>".
-                    if iceberg_field.initial_default.is_none() && iceberg_field.required {
-                        return Err(invalid_data!("Missing required field: {}", iceberg_field.name));
-                    }
-
-                    // TODO: Support the spec-defined non-null struct initial default `{}` by
-                    // creating a non-null struct and applying each child's initial default.
-                    // Tracked in https://github.com/apache/iceberg-rust/issues/3261.
-                    let default_value = match iceberg_field.initial_default.as_ref() {
-                        None => None,
-                        Some(Literal::Primitive(prim)) => Some(prim.clone()),
-                        Some(_) => {
-                            return Err(Error::new(
-                                ErrorKind::FeatureUnsupported,
-                                format!(
-                                    "Cannot read field {} that is absent from the data file: \
-                                     applying a non-primitive initial-default for {} is not yet \
-                                     supported",
-                                    iceberg_field.name, iceberg_field.field_type
-                                ),
+                    FieldValue::Null => {
+                        if iceberg_field.required {
+                            return Err(invalid_data!(
+                                "Missing required field: {}",
+                                iceberg_field.name
                             ));
                         }
-                    };
-
-                    ColumnSource::Add {
-                        value: default_value,
-                        target_type: target_type.clone(),
+                        ColumnSource::Add {
+                            value: None,
+                            target_type: target_type.clone(),
+                        }
                     }
-                };
-
-                Ok(column_source)
+                })
             })
             .collect()
     }
@@ -1603,7 +1576,7 @@ pub(crate) fn build_partition_constant(
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, LazyLock};
 
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
@@ -1614,19 +1587,32 @@ mod test {
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_cast::cast;
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
+    use rstest::rstest;
 
     use super::{field_with_id, schema_to_arrow_schema};
     use crate::ErrorKind;
     use crate::arrow::record_batch_transformer::{
-        PromotePlan, RecordBatchTransformer, RecordBatchTransformerBuilder,
+        ColumnConstant, FieldSources, PromotePlan, RecordBatchTransformer,
+        RecordBatchTransformerBuilder,
     };
-    use crate::arrow::{DEFAULT_MAP_FIELD_NAME, VariantExtensionType, build_partition_constant};
+    use crate::arrow::{
+        DEFAULT_MAP_FIELD_NAME, FieldIdSource, VariantExtensionType, build_partition_constant,
+    };
     use crate::spec::{
         ListType, Literal, MapType, NestedField, PrimitiveType, Schema, Struct, StructType, Type,
     };
 
     fn promote(source: &ArrayRef, target: &DataType, schema: &Schema) -> crate::Result<ArrayRef> {
-        PromotePlan::build(source.data_type(), target, schema, &HashMap::new())?.apply(source)
+        PromotePlan::build(source.data_type(), target, no_constants(schema))?.apply(source)
+    }
+
+    fn no_constants(snapshot_schema: &Schema) -> FieldSources<'_> {
+        static CONSTANTS: LazyLock<HashMap<i32, ColumnConstant>> = LazyLock::new(HashMap::new);
+        FieldSources {
+            snapshot_schema,
+            constant_fields: &CONSTANTS,
+            id_source: FieldIdSource::Embedded,
+        }
     }
 
     fn empty_schema() -> Schema {
@@ -1950,7 +1936,7 @@ mod test {
             ),
         ] {
             let err =
-                PromotePlan::build(&source, &target, &empty_schema(), &HashMap::new()).unwrap_err();
+                PromotePlan::build(&source, &target, no_constants(&empty_schema())).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
             assert!(err.to_string().contains(message), "{err}");
         }
@@ -1991,8 +1977,7 @@ mod test {
         let promoted = PromotePlan::build_field(
             &Field::new("v", source.data_type().clone(), true),
             &target,
-            &empty_schema(),
-            &HashMap::new(),
+            no_constants(&empty_schema()),
         )
         .unwrap()
         .apply(&source)
@@ -2030,8 +2015,7 @@ mod test {
         let err = PromotePlan::build_field(
             &Field::new("v", source.data_type().clone(), true),
             &variant_target(),
-            &empty_schema(),
-            &HashMap::new(),
+            no_constants(&empty_schema()),
         )
         .unwrap()
         .apply(&source)
@@ -2087,8 +2071,7 @@ mod test {
             PromotePlan::build_field(
                 &Field::new("v", source.data_type().clone(), true),
                 &variant_target(),
-                &empty_schema(),
-                &HashMap::new(),
+                no_constants(&empty_schema()),
             )
             .unwrap()
             .apply(&source)
@@ -2138,8 +2121,7 @@ mod test {
             let err = PromotePlan::build_field(
                 &Field::new("v", storage, true),
                 &variant_target(),
-                &empty_schema(),
-                &HashMap::new(),
+                no_constants(&empty_schema()),
             )
             .unwrap_err();
             assert_eq!((err.kind(), err.message().to_string()), expected);
@@ -3134,7 +3116,7 @@ mod test {
 
         let mut transformer =
             RecordBatchTransformerBuilder::new(snapshot_schema, &projected_field_ids)
-                .with_partition(partition_spec, partition_data)
+                .with_partition(partition_spec, partition_data, FieldIdSource::Embedded)
                 .expect("Failed to add partition constants")
                 .build();
 
@@ -3255,7 +3237,7 @@ mod test {
 
         let mut transformer =
             RecordBatchTransformerBuilder::new(snapshot_schema, &projected_field_ids)
-                .with_partition(partition_spec, partition_data)
+                .with_partition(partition_spec, partition_data, FieldIdSource::Embedded)
                 .expect("Failed to add partition constants")
                 .build();
 
@@ -3341,7 +3323,7 @@ mod test {
             2,
         )]));
         let mut transformer = RecordBatchTransformerBuilder::new(snapshot_schema, &[2])
-            .with_partition(partition_spec, partition_data)
+            .with_partition(partition_spec, partition_data, FieldIdSource::Embedded)
             .unwrap()
             .build();
         let batch = RecordBatch::try_new(parquet_schema, vec![Arc::new(file) as ArrayRef]).unwrap();
@@ -3359,6 +3341,69 @@ mod test {
             None,
         );
         assert_eq!(result.column(0).as_struct(), &expected);
+    }
+
+    /// `identity(s.region)` with `region` stored in the file. The types match the table's, so the
+    /// struct would otherwise pass through unchanged.
+    #[rstest]
+    #[case::embedded_ids(FieldIdSource::Embedded, 10)]
+    #[case::name_mapping(FieldIdSource::NameMapping, 7)]
+    fn identity_partition_value_and_stored_nested_field(
+        #[case] id_source: FieldIdSource,
+        #[case] expected: i32,
+    ) {
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(2, "region", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = crate::spec::PartitionSpec::builder(snapshot_schema.clone())
+            .add_partition_field("s.region", "region", crate::spec::Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let region = Fields::from(vec![field_with_id("region", DataType::Int32, true, 2)]);
+        let struct_array = |value| {
+            StructArray::new(
+                region.clone(),
+                vec![Arc::new(Int32Array::from(vec![value]))],
+                None,
+            )
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field_with_id(
+                "s",
+                DataType::Struct(region.clone()),
+                true,
+                1,
+            )])),
+            vec![Arc::new(struct_array(10))],
+        )
+        .unwrap();
+
+        let result = RecordBatchTransformerBuilder::new(snapshot_schema, &[1])
+            .with_partition(
+                Arc::new(partition_spec),
+                Struct::from_iter([Some(Literal::int(7))]),
+                id_source,
+            )
+            .unwrap()
+            .build()
+            .process_record_batch(batch)
+            .unwrap();
+
+        assert_eq!(result.column(0).as_struct(), &struct_array(expected));
     }
 
     /// Test that a dropped identity partition source column is skipped rather than erroring.
@@ -3417,7 +3462,7 @@ mod test {
         // The dropped source column must not cause an error here.
         let mut transformer =
             RecordBatchTransformerBuilder::new(evolved_schema, &projected_field_ids)
-                .with_partition(partition_spec, partition_data)
+                .with_partition(partition_spec, partition_data, FieldIdSource::Embedded)
                 .expect("dropped partition source column should be skipped, not error")
                 .build();
 
@@ -3512,7 +3557,7 @@ mod test {
 
         let mut transformer =
             RecordBatchTransformerBuilder::new(snapshot_schema, &projected_field_ids)
-                .with_partition(partition_spec, partition_data)
+                .with_partition(partition_spec, partition_data, FieldIdSource::Embedded)
                 .expect("Failed to add partition constants")
                 .build();
 
@@ -3617,7 +3662,7 @@ mod test {
 
         let mut transformer =
             RecordBatchTransformerBuilder::new(snapshot_schema, &projected_field_ids)
-                .with_partition(partition_spec, partition_data)
+                .with_partition(partition_spec, partition_data, FieldIdSource::Embedded)
                 .expect("Failed to add partition constants")
                 .build();
 
@@ -3711,7 +3756,7 @@ mod test {
         let projected_field_ids = [1, 2];
 
         let mut transformer = RecordBatchTransformerBuilder::new(schema, &projected_field_ids)
-            .with_partition(partition_spec, partition_data)
+            .with_partition(partition_spec, partition_data, FieldIdSource::Embedded)
             .expect("Should handle null partition values")
             .build();
 

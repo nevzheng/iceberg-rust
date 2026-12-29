@@ -64,7 +64,6 @@ impl FieldIdSource {
 
 /// Where the values of one field come from in one data file.
 #[derive(Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) enum FieldValue<'a, C> {
     /// Every row has the file's identity partition value.
     Partition(&'a Datum),
@@ -83,7 +82,6 @@ pub(crate) enum FieldValue<'a, C> {
 /// name mapping and positions only come after it in those rules. In a file with IDs, a stored
 /// column is read. `stored` is the file's column with the field's resolved ID, in whatever form the
 /// caller finds columns.
-#[allow(dead_code)]
 pub(crate) fn field_value<'a, C>(
     id_source: FieldIdSource,
     stored: Option<C>,

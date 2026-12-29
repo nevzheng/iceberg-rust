@@ -463,8 +463,11 @@ impl FileScanTaskReader {
         if let (Some(partition_spec), Some(partition_data)) =
             (task.partition_spec(), task.partition())
         {
-            record_batch_transformer_builder = record_batch_transformer_builder
-                .with_partition(Arc::clone(partition_spec), partition_data.clone())?;
+            record_batch_transformer_builder = record_batch_transformer_builder.with_partition(
+                Arc::clone(partition_spec),
+                partition_data.clone(),
+                file_schema.id_source,
+            )?;
         }
 
         if project_pos {

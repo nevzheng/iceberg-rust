@@ -45,6 +45,7 @@ mod predicate_visitor;
 mod projection;
 mod row_filter;
 mod row_lineage;
+pub(crate) use field_ids::{FieldIdSource, FieldValue, field_value};
 pub use file_reader::ArrowFileReader;
 pub use options::{ArrowReaderOptions, ParquetReadOptions};
 use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};
