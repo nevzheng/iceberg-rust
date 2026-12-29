@@ -62,7 +62,7 @@ const PARTITION_VALUE: i32 = 7;
 /// Which columns of the file have a field ID. The files with some IDs have an extra column `junk`
 /// without one.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum FileIds {
+pub(super) enum FileIds {
     None,
     All,
     AllButFirst,
@@ -116,7 +116,7 @@ impl FieldReads {
     }
 }
 
-fn table_schema() -> SchemaRef {
+pub(super) fn table_schema() -> SchemaRef {
     let int = || Type::Primitive(PrimitiveType::Int);
     let fields = vec![
         NestedField::optional(A, "a", int()),
@@ -156,7 +156,7 @@ fn table_schema() -> SchemaRef {
 
 /// Swaps `a` and `b`, so its result differs from both embedded IDs and positions, and maps
 /// `junk` to a field the files don't store.
-fn table_name_mapping() -> NameMapping {
+pub(super) fn table_name_mapping() -> NameMapping {
     NameMapping::new(vec![
         mapped(D, "junk", vec![]),
         mapped(B, "a", vec![]),
@@ -187,7 +187,7 @@ fn int_column(name: &str, id: Option<i32>, values: [i32; 2]) -> (FieldRef, Array
     )
 }
 
-fn file_batch(ids: FileIds, stores_partition_column: bool) -> RecordBatch {
+pub(super) fn file_batch(ids: FileIds, stores_partition_column: bool) -> RecordBatch {
     let id = |id: i32| (ids != FileIds::None).then_some(id);
 
     let x = field("x", DataType::Int32, true, id(S_X));

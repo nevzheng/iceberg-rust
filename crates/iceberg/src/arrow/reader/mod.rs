@@ -36,6 +36,8 @@ const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
 #[cfg(test)]
 mod field_id_tests;
+#[allow(dead_code)]
+mod field_ids;
 mod file_reader;
 mod options;
 mod pipeline;

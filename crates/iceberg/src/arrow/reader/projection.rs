@@ -297,6 +297,7 @@ pub(super) fn build_field_id_map(
 }
 
 /// Finds the Parquet leaf column index carrying `field_id`, skipping id-less leaves.
+#[allow(dead_code)]
 pub(super) fn find_leaf_by_field_id(
     parquet_schema: &SchemaDescriptor,
     field_id: i32,
@@ -313,7 +314,7 @@ pub(super) fn find_leaf_by_field_id(
 /// Build a fallback field ID map for Parquet files without embedded field IDs.
 ///
 /// Returns the number of primitive (leaf) columns in a Parquet type, recursing into groups.
-fn leaf_count(ty: &parquet::schema::types::Type) -> usize {
+pub(super) fn leaf_count(ty: &parquet::schema::types::Type) -> usize {
     if ty.is_primitive() {
         1
     } else {
@@ -579,7 +580,7 @@ fn collect_projected_leaves(
 }
 
 /// Returns the field ID in `field`'s `PARQUET:field_id` metadata, if it has a valid one.
-fn parquet_field_id(field: &Field) -> Option<i32> {
+pub(super) fn parquet_field_id(field: &Field) -> Option<i32> {
     field
         .metadata()
         .get(PARQUET_FIELD_ID_META_KEY)
@@ -760,6 +761,7 @@ impl PresenceWalk<'_> {
 ///
 /// # Returns
 /// Arrow schema with field IDs assigned based on name mapping
+#[allow(dead_code)]
 pub(super) fn apply_name_mapping_to_arrow_schema(
     arrow_schema: ArrowSchemaRef,
     name_mapping: &NameMapping,
@@ -995,7 +997,7 @@ fn is_map_group(parquet_field: &ParquetType) -> bool {
 
 /// Whether `repeated`, the only child of the LIST group `list`, is itself the list element.
 /// These are the backward-compatibility rules of the Parquet spec, as parquet-rs applies them.
-fn is_two_level_list(list: &ParquetType, repeated: &ParquetType) -> bool {
+pub(super) fn is_two_level_list(list: &ParquetType, repeated: &ParquetType) -> bool {
     if repeated.is_primitive() {
         return true;
     }
@@ -1015,7 +1017,7 @@ fn is_two_level_list(list: &ParquetType, repeated: &ParquetType) -> bool {
 }
 
 /// Returns the first entry in `mapped_fields` that lists `name`.
-fn find_mapped_field<'a>(
+pub(super) fn find_mapped_field<'a>(
     mapped_fields: impl IntoIterator<Item = &'a MappedField>,
     name: &str,
 ) -> Option<&'a MappedField> {
@@ -1105,6 +1107,7 @@ fn coerce_list_layouts_or_share(field: &FieldRef) -> FieldRef {
 /// Why at schema level (not per-batch): Efficiency - avoids repeated schema modification.
 /// Why only top-level: Nested projection uses leaf column indices, not parent struct IDs.
 /// Why 1-indexed: Compatibility with iceberg-java's ParquetSchemaUtil.addFallbackIds().
+#[allow(dead_code)]
 pub(super) fn add_fallback_field_ids_to_arrow_schema(
     arrow_schema: &ArrowSchemaRef,
 ) -> Arc<ArrowSchema> {
