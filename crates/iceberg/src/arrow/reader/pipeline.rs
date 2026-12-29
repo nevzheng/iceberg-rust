@@ -36,6 +36,7 @@ use parquet::arrow::{
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
 use super::predicate_visitor::residual_for_missing_fields;
+use super::projection::has_field_ids;
 use super::row_lineage::synthesize_row_id_column;
 use super::{
     ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
@@ -65,7 +66,7 @@ use crate::spec::{Datum, PartitionSpec, Struct};
 use crate::{Error, ErrorKind};
 
 /// Returns true if any field, at any depth, carries a Parquet field id.
-fn fields_have_field_ids(fields: &Fields) -> bool {
+pub(super) fn fields_have_field_ids(fields: &Fields) -> bool {
     fields.iter().any(|field| field_has_field_id(field))
 }
 
@@ -223,8 +224,8 @@ impl FileScanTaskReader {
         // at any depth carries one.
         // Corresponds to Java's ParquetSchemaUtil.hasIds()
         // https://github.com/apache/iceberg/blob/9203eaff9eb97fef9d1f5a3ef4460e8453adaed9/parquet/src/main/java/org/apache/iceberg/parquet/ParquetSchemaUtil.java#L281-L283
-        let missing_field_ids = !arrow_metadata.schema().fields().is_empty()
-            && !fields_have_field_ids(arrow_metadata.schema().fields());
+        let missing_field_ids =
+            !has_field_ids(arrow_metadata.metadata().file_metadata().schema_descr());
 
         // Position-based fallback applies only when the file has no embedded field IDs
         // AND no name mapping is available. With a name mapping, field IDs are assigned
@@ -335,14 +336,14 @@ impl FileScanTaskReader {
 
         // Create projection mask based on field IDs
         // - If file has embedded IDs: field-ID-based projection
-        // - If name mapping applied: field-ID-based projection using the IDs the name
-        //   mapping assigned to the Arrow schema
+        // - If name mapping applied: field-ID-based projection using mapped Parquet names
         // - Otherwise: position-based fallback projection
         let mut projection_mask = ArrowReader::get_arrow_projection_mask(
             &project_field_ids_without_metadata,
             task.schema(),
             record_batch_stream_builder.parquet_schema(),
             record_batch_stream_builder.schema(),
+            task.name_mapping().map(Arc::as_ref),
             use_position_fallback, // Whether to use position-based (true) or field-ID-based (false) projection
         )?;
 
@@ -568,7 +569,7 @@ impl FileScanTaskReader {
 
             let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
                 record_batch_stream_builder.parquet_schema(),
-                record_batch_stream_builder.schema(),
+                task.name_mapping().map(Arc::as_ref),
                 &predicate,
                 use_position_fallback,
             )?;
@@ -654,7 +655,7 @@ impl FileScanTaskReader {
             row_filter_predicates.extend(ArrowReader::build_equality_delete_predicates(
                 &eq_delete_sets,
                 record_batch_stream_builder.parquet_schema(),
-                record_batch_stream_builder.schema(),
+                task.name_mapping().map(Arc::as_ref),
                 use_position_fallback,
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),

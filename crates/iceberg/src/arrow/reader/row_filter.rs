@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
+use arrow_schema::ArrowError;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
@@ -40,8 +40,8 @@ use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::page_index_evaluator::PageIndexEvaluator;
 use crate::expr::visitors::row_group_metrics_evaluator::RowGroupMetricsEvaluator;
 use crate::spec::{
-    Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct, Type,
-    prune_columns,
+    Datum, Literal, NameMapping, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct,
+    Type, prune_columns,
 };
 use crate::{Error, ErrorKind};
 
@@ -112,14 +112,14 @@ impl ArrowReader {
     pub(super) fn build_equality_delete_predicates(
         sets: &[Arc<EqDeleteSet>],
         parquet_schema: &SchemaDescriptor,
-        arrow_schema: &ArrowSchemaRef,
+        name_mapping: Option<&NameMapping>,
         use_position_fallback: bool,
         schema: &Schema,
         partition_spec: Option<&PartitionSpec>,
         partition: Option<&Struct>,
     ) -> Result<Vec<Box<dyn ArrowPredicate>>> {
         let field_id_map =
-            Self::resolve_field_id_map(parquet_schema, arrow_schema, use_position_fallback)?;
+            Self::resolve_field_id_map(parquet_schema, name_mapping, use_position_fallback)?;
 
         let missing_field_ids: HashSet<i32> = sets
             .iter()
@@ -3181,7 +3181,7 @@ mod tests {
         let result = ArrowReader::build_equality_delete_predicates(
             &[set],
             &parquet_schema,
-            &Arc::new(ArrowSchema::empty()),
+            None,
             false,
             &Schema::builder().build().unwrap(),
             None,
