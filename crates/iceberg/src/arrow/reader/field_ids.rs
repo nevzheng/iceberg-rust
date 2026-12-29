@@ -107,6 +107,17 @@ pub(crate) struct ResolvedParquetColumns {
     pub(crate) reader_schema: ArrowSchemaRef,
 }
 
+impl ResolvedParquetColumns {
+    /// The leaf columns to read for a primitive field or a field that is read as a whole. Empty
+    /// if the file doesn't store it.
+    pub(super) fn leaves_under(&self, field_id: i32) -> Range<usize> {
+        match self.leaves.get(&field_id) {
+            Some(&leaf) => leaf..leaf + 1,
+            None => self.groups.get(&field_id).cloned().unwrap_or_default(),
+        }
+    }
+}
+
 /// Resolves the field IDs of a Parquet file from its Parquet schema, and copies them to
 /// `arrow_schema`, the Arrow schema parquet-rs built from it.
 ///

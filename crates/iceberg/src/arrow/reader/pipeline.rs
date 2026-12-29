@@ -322,17 +322,12 @@ impl FileScanTaskReader {
             .copied()
             .collect();
 
-        // Create projection mask based on field IDs
-        // - If file has embedded IDs: field-ID-based projection
-        // - If name mapping applied: field-ID-based projection using mapped Parquet names
-        // - Otherwise: position-based fallback projection
         let mut projection_mask = ArrowReader::get_arrow_projection_mask(
             &project_field_ids_without_metadata,
             task.schema(),
             record_batch_stream_builder.parquet_schema(),
-            &file_schema.schema,
-            task.name_mapping().map(Arc::as_ref),
-            use_position_fallback, // Whether to use position-based (true) or field-ID-based (false) projection
+            &file_schema,
+            &columns,
         )?;
 
         // A projection with no data columns leaves `project_field_ids_without_metadata`

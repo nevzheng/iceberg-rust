@@ -31,6 +31,7 @@ use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use parquet::basic::{ConvertedType, LogicalType, Repetition};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
+use super::field_ids::{FieldIdSource, ResolvedFileSchema, ResolvedParquetColumns};
 use super::pipeline::fields_have_field_ids;
 use super::{ArrowReader, CollectFieldIdVisitor};
 use crate::arrow::schema::validate_variant_storage;
@@ -83,9 +84,8 @@ impl ArrowReader {
         field_ids: &[i32],
         iceberg_schema_of_task: &Schema,
         parquet_schema: &SchemaDescriptor,
-        arrow_schema: &ArrowSchemaRef,
-        name_mapping: Option<&NameMapping>,
-        use_fallback: bool, // Position-based fallback: file lacks embedded field IDs and no name mapping assigned any
+        file_schema: &ResolvedFileSchema,
+        columns: &ResolvedParquetColumns,
     ) -> Result<ProjectionMask> {
         fn type_promotion_is_valid(
             file_type: Option<&PrimitiveType>,
@@ -124,12 +124,12 @@ impl ArrowReader {
             return Ok(ProjectionMask::all());
         }
 
-        if use_fallback {
-            // Position-based projection necessary because file lacks embedded field IDs
-            Self::get_arrow_projection_mask_fallback(field_ids, parquet_schema)
+        if file_schema.id_source == FieldIdSource::Position {
+            // Only top-level columns have an ID, and each is read whole, as in iceberg-java's
+            // `ParquetSchemaUtil.pruneColumnsFallback`.
+            let leaves = field_ids.iter().flat_map(|id| columns.leaves_under(*id));
+            Ok(ProjectionMask::leaves(parquet_schema, leaves))
         } else {
-            // Field-ID-based projection using embedded field IDs from Parquet metadata
-
             // Parquet's columnar format requires leaf-level (not top-level struct/list/map) projection
             let mut projected = ProjectedFields::default();
             for field_id in field_ids {
@@ -143,21 +143,21 @@ impl ArrowReader {
                 &projected,
                 iceberg_schema_of_task,
                 parquet_schema,
-                arrow_schema,
-                name_mapping,
+                &file_schema.schema,
+                columns,
                 type_promotion_is_valid,
             )
         }
     }
 
-    /// Standard projection using embedded field IDs from Parquet metadata.
+    /// Projection of a file whose fields have embedded or name-mapped IDs at every depth.
     /// For iceberg-java compatibility with ParquetSchemaUtil.pruneColumns().
     fn get_arrow_projection_mask_with_field_ids(
         projected: &ProjectedFields,
         iceberg_schema_of_task: &Schema,
         parquet_schema: &SchemaDescriptor,
         arrow_schema: &ArrowSchemaRef,
-        name_mapping: Option<&NameMapping>,
+        columns: &ResolvedParquetColumns,
         type_promotion_is_valid: fn(Option<&PrimitiveType>, Option<&PrimitiveType>) -> bool,
     ) -> Result<ProjectionMask> {
         let leaf_field_ids = &projected.leaf_ids;
@@ -190,44 +190,21 @@ impl ArrowReader {
             ArrowSchema::new_with_metadata(collected_fields, arrow_schema.metadata().clone());
         let iceberg_schema = arrow_schema_to_schema(&projected_arrow_schema)?;
 
-        let mut column_map: HashMap<i32, Vec<usize>> = HashMap::new();
-        if let Some(map) = build_field_id_map(parquet_schema)? {
-            for (id, idx) in map {
-                column_map.entry(id).or_default().push(idx);
-            }
-            collect_embedded_variant_leaves(
-                parquet_schema,
-                &projected_variant_ids,
-                &mut column_map,
-            );
-        } else if let Some(mapping) = name_mapping {
-            collect_field_ids_from_name_mapping(
-                parquet_schema,
-                mapping,
-                &projected_variant_ids,
-                &mut |id, idx| {
-                    column_map.entry(id).or_default().push(idx);
-                },
-            );
-        }
-
         // Schema evolution: New columns may not exist in old Parquet files.
         // We only project existing columns; RecordBatchTransformer adds default/NULL values.
         let mut indices = Vec::with_capacity(leaf_field_ids.len() + presence.len());
         for field_id in leaf_field_ids {
-            if projected_variant_ids.contains(field_id) {
-                if let Some(col_indices) = column_map.get(field_id) {
-                    indices.extend_from_slice(col_indices);
-                }
-            } else if let Some(col_indices) = column_map.get(field_id)
-                && let Some(file_field) = iceberg_schema.field_by_id(*field_id)
-                && let Some(projected_field) = iceberg_schema_of_task.field_by_id(*field_id)
-                && type_promotion_is_valid(
-                    file_field.field_type.as_primitive_type(),
-                    projected_field.field_type.as_primitive_type(),
-                )
-            {
-                indices.extend_from_slice(col_indices);
+            let is_readable = projected_variant_ids.contains(field_id)
+                || (iceberg_schema.field_by_id(*field_id))
+                    .zip(iceberg_schema_of_task.field_by_id(*field_id))
+                    .is_some_and(|(file_field, projected_field)| {
+                        type_promotion_is_valid(
+                            file_field.field_type.as_primitive_type(),
+                            projected_field.field_type.as_primitive_type(),
+                        )
+                    });
+            if is_readable {
+                indices.extend(columns.leaves_under(*field_id));
             }
         }
 
@@ -235,29 +212,6 @@ impl ArrowReader {
         indices.extend(presence);
 
         Ok(ProjectionMask::leaves(parquet_schema, indices))
-    }
-
-    /// Fallback projection for Parquet files without field IDs.
-    /// Uses position-based matching: field ID N → column position N-1.
-    /// Projects entire top-level columns (including nested content) for iceberg-java compatibility.
-    fn get_arrow_projection_mask_fallback(
-        field_ids: &[i32],
-        parquet_schema: &SchemaDescriptor,
-    ) -> Result<ProjectionMask> {
-        // Position-based: field_id N → column N-1 (field IDs are 1-indexed)
-        let parquet_root_fields = parquet_schema.root_schema().get_fields();
-        let mut root_indices = vec![];
-
-        for field_id in field_ids.iter() {
-            let parquet_pos = (*field_id - 1) as usize;
-
-            if parquet_pos < parquet_root_fields.len() {
-                root_indices.push(parquet_pos);
-            }
-            // RecordBatchTransformer adds missing columns with NULL values
-        }
-
-        Ok(ProjectionMask::roots(parquet_schema, root_indices))
     }
 }
 
@@ -272,6 +226,7 @@ pub(super) fn has_field_ids(parquet_schema: &SchemaDescriptor) -> bool {
 
 /// Build the map of parquet field id to Parquet column index in the schema.
 /// Returns None if the Parquet file doesn't have field IDs embedded (e.g., migrated tables).
+#[allow(dead_code)]
 pub(super) fn build_field_id_map(
     parquet_schema: &SchemaDescriptor,
 ) -> Result<Option<HashMap<i32, usize>>> {
@@ -349,6 +304,7 @@ pub(super) fn build_fallback_field_id_map(
     column_map
 }
 
+#[allow(dead_code)]
 fn collect_embedded_variant_leaves(
     parquet_schema: &SchemaDescriptor,
     variant_ids: &HashSet<i32>,
@@ -1156,6 +1112,7 @@ mod tests {
     use parquet_variant_compute::{VariantArray, cast_to_variant, json_to_variant, shred_variant};
     use tempfile::TempDir;
 
+    use super::super::field_ids::resolve_parquet_file;
     use super::{drop_two_level_list_element_ids, parquet_field_id};
     use crate::arrow::{ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
     use crate::expr::{Bind, Reference};
@@ -1166,6 +1123,25 @@ mod tests {
         StructType, Type, VariantType,
     };
     use crate::{ErrorKind, Runtime};
+
+    /// Resolves the file's IDs as the reader does, then builds the projection mask.
+    fn projection_mask(
+        field_ids: &[i32],
+        table_schema: &Schema,
+        parquet_schema: &SchemaDescriptor,
+        arrow_schema: &Arc<ArrowSchema>,
+        name_mapping: Option<&NameMapping>,
+    ) -> crate::Result<ProjectionMask> {
+        let (file_schema, columns) =
+            resolve_parquet_file(arrow_schema, parquet_schema, table_schema, name_mapping)?;
+        ArrowReader::get_arrow_projection_mask(
+            field_ids,
+            table_schema,
+            parquet_schema,
+            &file_schema,
+            &columns,
+        )
+    }
 
     #[tokio::test]
     async fn test_partial_field_ids_preserve_embedded_ids() {
@@ -1353,13 +1329,12 @@ mod tests {
                 expected
             );
             assert_eq!(
-                ArrowReader::get_arrow_projection_mask(
+                projection_mask(
                     &[1],
                     &schema,
                     &parquet_schema,
                     &arrow_schema,
-                    Some(&mapping),
-                    false
+                    Some(&mapping)
                 )
                 .unwrap(),
                 ProjectionMask::leaves(&parquet_schema, [0, 1])
@@ -1680,13 +1655,12 @@ mod tests {
                     super::apply_name_mapping_to_arrow_schema(file_arrow_schema, &mapping).unwrap()
                 };
                 assert_eq!(
-                    ArrowReader::get_arrow_projection_mask(
+                    projection_mask(
                         &[2],
                         &schema,
                         &parquet_schema,
                         &mapped_schema,
-                        (!embedded_ids).then_some(mapping.as_ref()),
-                        false
+                        (!embedded_ids).then_some(mapping.as_ref())
                     )
                     .unwrap(),
                     ProjectionMask::leaves(&parquet_schema, [0, 1])
@@ -1846,15 +1820,8 @@ message schema {
         let parquet_schema = SchemaDescriptor::new(Arc::new(parquet_type));
 
         // Try projecting the fields c2 and c3 with the unsupported data types
-        let err = ArrowReader::get_arrow_projection_mask(
-            &[1, 2, 3],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap_err();
+        let err =
+            projection_mask(&[1, 2, 3], &schema, &parquet_schema, &arrow_schema, None).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert_eq!(
@@ -1863,15 +1830,8 @@ message schema {
         );
 
         // Omitting field c2, we still get an error due to c3 being selected
-        let err = ArrowReader::get_arrow_projection_mask(
-            &[1, 3],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap_err();
+        let err =
+            projection_mask(&[1, 3], &schema, &parquet_schema, &arrow_schema, None).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert_eq!(
@@ -1880,15 +1840,8 @@ message schema {
         );
 
         // Finally avoid selecting fields with unsupported data types
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .expect("Some ProjectionMask");
+        let mask = projection_mask(&[1], &schema, &parquet_schema, &arrow_schema, None)
+            .expect("Some ProjectionMask");
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0]));
     }
 
@@ -1945,42 +1898,20 @@ message schema {
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
 
         // Both fields: all three leaves.
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1, 2],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask = projection_mask(&[1, 2], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2]));
 
         // Variant only: its two leaves (metadata, value).
-        let mask_variant = ArrowReader::get_arrow_projection_mask(
-            &[2],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask_variant =
+            projection_mask(&[2], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(
             mask_variant,
             ProjectionMask::leaves(&parquet_schema, vec![1, 2])
         );
 
         // Primitive only: variant leaves must not leak in.
-        let mask_primitive = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask_primitive =
+            projection_mask(&[1], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(
             mask_primitive,
             ProjectionMask::leaves(&parquet_schema, vec![0])
@@ -2047,15 +1978,7 @@ message schema {
         let parquet_schema =
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
         let mask_for = |field_ids: &[i32]| {
-            ArrowReader::get_arrow_projection_mask(
-                field_ids,
-                &schema,
-                &parquet_schema,
-                &arrow_schema,
-                None,
-                false,
-            )
-            .unwrap()
+            projection_mask(field_ids, &schema, &parquet_schema, &arrow_schema, None).unwrap()
         };
 
         assert_eq!(
@@ -2098,15 +2021,8 @@ message schema {
                 )
                 .unwrap(),
             ));
-            ArrowReader::get_arrow_projection_mask(
-                &[1, 2],
-                &schema,
-                &parquet_schema,
-                &arrow_schema,
-                None,
-                false,
-            )
-            .map(|mask| (mask, parquet_schema))
+            projection_mask(&[1, 2], &schema, &parquet_schema, &arrow_schema, None)
+                .map(|mask| (mask, parquet_schema))
         };
         let error_of = |storage: DataType| {
             let err = mask_for(storage).unwrap_err();
@@ -2257,15 +2173,8 @@ message schema {
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
 
         // Nested variant: both of its leaves.
-        let mask_variant = ArrowReader::get_arrow_projection_mask(
-            &[3],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask_variant =
+            projection_mask(&[3], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(
             mask_variant,
             ProjectionMask::leaves(&parquet_schema, vec![1, 2]),
@@ -2273,30 +2182,16 @@ message schema {
         );
 
         // Sibling primitive: no variant leaves.
-        let mask_primitive = ArrowReader::get_arrow_projection_mask(
-            &[2],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask_primitive =
+            projection_mask(&[2], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(
             mask_primitive,
             ProjectionMask::leaves(&parquet_schema, vec![0])
         );
 
         // Both.
-        let mask_both = ArrowReader::get_arrow_projection_mask(
-            &[2, 3],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask_both =
+            projection_mask(&[2, 3], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(
             mask_both,
             ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2])
@@ -2355,15 +2250,7 @@ message schema {
         let parquet_schema =
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
 
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask = projection_mask(&[1], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1, 2]));
     }
 
@@ -2409,15 +2296,7 @@ message schema {
         let parquet_schema =
             SchemaDescriptor::new(Arc::new(parse_message_type(message_type).unwrap()));
 
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[1],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask = projection_mask(&[1], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![0, 1]));
     }
 
@@ -2509,26 +2388,11 @@ message schema {
                 .unwrap(),
         );
 
-        let mask = ArrowReader::get_arrow_projection_mask(
-            &[5],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let mask = projection_mask(&[5], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(mask, ProjectionMask::leaves(&parquet_schema, vec![2, 3]));
 
-        let nested_mask = ArrowReader::get_arrow_projection_mask(
-            &[6],
-            &schema,
-            &parquet_schema,
-            &arrow_schema,
-            None,
-            false,
-        )
-        .unwrap();
+        let nested_mask =
+            projection_mask(&[6], &schema, &parquet_schema, &arrow_schema, None).unwrap();
         assert_eq!(
             nested_mask,
             ProjectionMask::leaves(&parquet_schema, vec![4, 5])
@@ -2546,15 +2410,8 @@ message schema {
             )
             .with_metadata(field_id_meta(6)),
         ]));
-        let err = ArrowReader::get_arrow_projection_mask(
-            &[6],
-            &schema,
-            &parquet_schema,
-            &invalid_arrow_schema,
-            None,
-            false,
-        )
-        .unwrap_err();
+        let err = projection_mask(&[6], &schema, &parquet_schema, &invalid_arrow_schema, None)
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
@@ -2703,13 +2560,12 @@ message schema {
                 .unwrap(),
         );
 
-        let mask_struct_variant = ArrowReader::get_arrow_projection_mask(
+        let mask_struct_variant = projection_mask(
             &[4],
             &schema,
             &parquet_schema,
             &arrow_schema,
             Some(&mapping),
-            false,
         )
         .unwrap();
         assert_eq!(
@@ -2717,13 +2573,12 @@ message schema {
             ProjectionMask::leaves(&parquet_schema, vec![3, 4])
         );
 
-        let mask_list_variant = ArrowReader::get_arrow_projection_mask(
+        let mask_list_variant = projection_mask(
             &[6],
             &schema,
             &parquet_schema,
             &arrow_schema,
             Some(&mapping),
-            false,
         )
         .unwrap();
         assert_eq!(
@@ -2731,13 +2586,12 @@ message schema {
             ProjectionMask::leaves(&parquet_schema, vec![5, 6])
         );
 
-        let mask_nested_repeated_variant = ArrowReader::get_arrow_projection_mask(
+        let mask_nested_repeated_variant = projection_mask(
             &[8],
             &schema,
             &parquet_schema,
             &arrow_schema,
             Some(&mapping),
-            false,
         )
         .unwrap();
         assert_eq!(
@@ -2745,13 +2599,12 @@ message schema {
             ProjectionMask::leaves(&parquet_schema, vec![7, 8])
         );
 
-        let mask_all = ArrowReader::get_arrow_projection_mask(
+        let mask_all = projection_mask(
             &[1, 4, 6, 8],
             &schema,
             &parquet_schema,
             &arrow_schema,
             Some(&mapping),
-            false,
         )
         .unwrap();
         assert_eq!(
@@ -5550,17 +5403,8 @@ message schema {
                 .build()
                 .unwrap(),
         );
-        let mask = |ids: &[i32]| {
-            ArrowReader::get_arrow_projection_mask(
-                ids,
-                &table,
-                &parquet_schema,
-                &file_arrow,
-                None,
-                false,
-            )
-            .unwrap()
-        };
+        let mask =
+            |ids: &[i32]| projection_mask(ids, &table, &parquet_schema, &file_arrow, None).unwrap();
         assert_eq!(
             mask(&[1, 2]),
             ProjectionMask::leaves(&parquet_schema, vec![0, 4])
@@ -5660,15 +5504,7 @@ message schema {
             .build()
             .unwrap();
         assert_eq!(
-            ArrowReader::get_arrow_projection_mask(
-                &[20],
-                &table,
-                &parquet_schema,
-                &file_arrow,
-                None,
-                false
-            )
-            .unwrap(),
+            projection_mask(&[20], &table, &parquet_schema, &file_arrow, None).unwrap(),
             ProjectionMask::leaves(&parquet_schema, vec![6])
         );
     }
