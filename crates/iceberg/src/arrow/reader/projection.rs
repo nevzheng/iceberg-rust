@@ -45,23 +45,13 @@ use crate::spec::{
 };
 
 impl ArrowReader {
-    pub(super) fn build_field_id_set_and_map(
-        parquet_schema: &SchemaDescriptor,
-        name_mapping: Option<&NameMapping>,
-        predicate: &BoundPredicate,
-        use_position_fallback: bool,
-    ) -> Result<(HashSet<i32>, HashMap<i32, usize>)> {
-        // Collects all Iceberg field IDs referenced in the filter predicate
+    /// Returns the ID of every field `predicate` refers to.
+    pub(super) fn predicate_field_ids(predicate: &BoundPredicate) -> Result<HashSet<i32>> {
         let mut collector = CollectFieldIdVisitor {
             field_ids: HashSet::default(),
         };
         visit(&mut collector, predicate)?;
-
-        let iceberg_field_ids = collector.field_ids();
-        let field_id_map =
-            Self::resolve_field_id_map(parquet_schema, name_mapping, use_position_fallback)?;
-
-        Ok((iceberg_field_ids, field_id_map))
+        Ok(collector.field_ids())
     }
 
     /// Resolves the field-id-to-leaf-column-index map for a Parquet file
@@ -1298,10 +1288,6 @@ mod tests {
                 .unwrap(),
         );
         let arrow_schema = Arc::new(crate::arrow::schema_to_arrow_schema(&schema).unwrap());
-        let predicate = Reference::new("after")
-            .equal_to(Datum::int(2))
-            .bind(schema.clone(), true)
-            .unwrap();
         for map in [
             "repeated group m (MAP_KEY_VALUE) { required binary key (UTF8); optional int32 value; }",
             "optional group m (MAP_KEY_VALUE) { repeated group pairs { required binary k (UTF8); optional int32 v; } }",
@@ -1318,14 +1304,10 @@ mod tests {
                 "{map}"
             );
             assert_eq!(
-                ArrowReader::build_field_id_set_and_map(
-                    &parquet_schema,
-                    Some(&mapping),
-                    &predicate,
-                    false
-                )
-                .unwrap()
-                .1,
+                resolve_parquet_file(&arrow_schema, &parquet_schema, &schema, Some(&mapping))
+                    .unwrap()
+                    .1
+                    .leaves,
                 expected
             );
             assert_eq!(

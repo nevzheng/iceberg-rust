@@ -30,7 +30,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelectio
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
+use super::{ArrowReader, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
 use crate::arrow::record_batch_transformer::{RecordBatchTransformerBuilder, constants_map};
@@ -53,11 +53,7 @@ impl ArrowReader {
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
     ) -> Result<Box<dyn ArrowPredicate>> {
-        let mut collector = CollectFieldIdVisitor {
-            field_ids: HashSet::default(),
-        };
-        visit(&mut collector, predicates)?;
-        let iceberg_field_ids = collector.field_ids();
+        let iceberg_field_ids = Self::predicate_field_ids(predicates)?;
 
         // Collect Parquet column indices from field ids, keeping each column's field id.
         // If the field id is not found in Parquet schema, it will be ignored due to schema evolution.

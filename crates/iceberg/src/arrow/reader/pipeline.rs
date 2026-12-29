@@ -222,6 +222,7 @@ impl FileScanTaskReader {
             task.schema(),
             task.name_mapping().map(Arc::as_ref),
         )?;
+        let columns = Arc::new(columns);
         let use_position_fallback = file_schema.id_source == FieldIdSource::Position;
         // The table metadata columns are only recognized by embedded IDs.
         let embedded_leaf = |field_id: i32| {
@@ -550,18 +551,13 @@ impl FileScanTaskReader {
             // rewrite it here. Matches TableScan::with_filter.
             let predicate = predicate.rewrite_not();
 
-            let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
-                record_batch_stream_builder.parquet_schema(),
-                task.name_mapping().map(Arc::as_ref),
-                &predicate,
-                use_position_fallback,
-            )?;
+            let predicate_field_ids = ArrowReader::predicate_field_ids(&predicate)?;
             // Apply the residual before the row filter and every pruning layer below, so they all
             // see the same predicate.
             let predicate = residual_for_missing_fields(
                 predicate,
-                &iceberg_field_ids,
-                &field_id_map,
+                &predicate_field_ids,
+                &columns.leaves,
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),
@@ -570,7 +566,7 @@ impl FileScanTaskReader {
             row_filter_predicates.push(ArrowReader::build_scan_predicate(
                 &predicate,
                 record_batch_stream_builder.parquet_schema(),
-                &field_id_map,
+                &columns.leaves,
                 task.schema(),
             )?);
 
@@ -583,7 +579,7 @@ impl FileScanTaskReader {
                 selected_row_group_indices = Some(ArrowReader::get_selected_row_group_indices(
                     &predicate,
                     record_batch_stream_builder.metadata(),
-                    &field_id_map,
+                    &columns.leaves,
                     task.schema(),
                     candidates.as_ref(),
                 )?);
@@ -598,7 +594,7 @@ impl FileScanTaskReader {
                 // Spawned for the same reason as the open (#3276).
                 let bloom_predicate = predicate.clone();
                 let bloom_candidates = candidates.as_ref().to_vec();
-                let bloom_field_ids = field_id_map.clone();
+                let bloom_columns = Arc::clone(&columns);
                 let mut builder = record_batch_stream_builder;
                 let (builder, bloom_filtered) = self
                     .runtime
@@ -608,7 +604,7 @@ impl FileScanTaskReader {
                             &bloom_predicate,
                             &mut builder,
                             &bloom_candidates,
-                            &bloom_field_ids,
+                            &bloom_columns.leaves,
                         )
                         .await;
                         (builder, filtered)
@@ -628,7 +624,7 @@ impl FileScanTaskReader {
                     &predicate,
                     record_batch_stream_builder.metadata(),
                     &selected_row_group_indices,
-                    &field_id_map,
+                    &columns.leaves,
                     task.schema(),
                 )?;
             }
