@@ -30,7 +30,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelectio
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::field_ids::ResolvedParquetColumns;
+use super::field_ids::{FieldIdSource, FieldValue, ResolvedParquetColumns, field_value};
 use super::{ArrowReader, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
@@ -104,23 +104,29 @@ impl ArrowReader {
     /// on a hash-set lookup (see `EqDeleteSet`). It keeps a row unless its key tuple is present
     /// in that set. A row is deleted when it matches any set (the predicates are AND-ed by the `RowFilter`).
     ///
-    /// A key column the data file does not store reads as the value projection gives it (see
-    /// [`missing_field_values`]), the same for every row of the file.
+    /// A key column that isn't read from the data file has the value projection gives it (see
+    /// [`constant_field_values`]), the same for every row of the file.
     pub(super) fn build_equality_delete_predicates(
         sets: &[Arc<EqDeleteSet>],
         parquet_schema: &SchemaDescriptor,
         columns: &ResolvedParquetColumns,
+        id_source: FieldIdSource,
         schema: &Schema,
         partition_spec: Option<&PartitionSpec>,
         partition: Option<&Struct>,
     ) -> Result<Vec<Box<dyn ArrowPredicate>>> {
-        let missing_field_ids: HashSet<i32> = sets
+        let key_field_ids: HashSet<i32> = sets
             .iter()
             .flat_map(|set| set.fields.iter().map(|(_, id, _)| *id))
-            .filter(|id| !columns.leaves.contains_key(id))
             .collect();
-        let missing_values =
-            missing_field_values(&missing_field_ids, schema, partition_spec, partition)?;
+        let constant_values = constant_field_values(
+            &key_field_ids,
+            &columns.leaves,
+            id_source,
+            schema,
+            partition_spec,
+            partition,
+        )?;
 
         let mut predicates: Vec<Box<dyn ArrowPredicate>> = Vec::new();
         for set in sets {
@@ -128,12 +134,15 @@ impl ArrowReader {
                 continue;
             }
 
-            // Parquet leaf index for each key column, in `fields` order; a column dropped
-            // from this file by schema evolution has no entry.
+            // Parquet leaf index for each key column to read from this file, in `fields` order.
+            // The others have the same value in every row.
             let leaf_indices: Vec<Option<usize>> = set
                 .fields
                 .iter()
-                .map(|(_, id, _)| columns.leaves.get(id).copied())
+                .map(|(_, id, _)| {
+                    let leaf = columns.leaves.get(id).copied();
+                    leaf.filter(|_| !constant_values.contains_key(id))
+                })
                 .collect();
 
             // The probe reads each key column as a root column of the filter batch.
@@ -145,20 +154,20 @@ impl ArrowReader {
                 }
             }
 
-            // The probe key with the value of every column this file does not store filled in.
-            // Columns the file stores stay `None` here and are set per row.
+            // The probe key with the value of every column not read from this file filled in.
+            // Columns read from the file stay `None` here and are set per row.
             let constant_key = EqDeleteKey(
                 set.fields
                     .iter()
                     .zip(&leaf_indices)
                     .map(|((_, id, _), leaf)| match leaf {
                         Some(_) => None,
-                        None => missing_values.get(id).cloned(),
+                        None => constant_values.get(id).cloned(),
                     })
                     .collect(),
             );
 
-            // The key columns this file stores, in leaf order (the filter batch's column order).
+            // The key columns read from this file, in leaf order (the filter batch's column order).
             let mut stored: Vec<(usize, i32)> = set
                 .fields
                 .iter()
@@ -169,7 +178,7 @@ impl ArrowReader {
             let (column_indices, stored_ids): (Vec<usize>, Vec<i32>) = stored.into_iter().unzip();
             let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
 
-            // Every key column is missing, so every row has the same key and one lookup
+            // No key column is read from the file, so every row has the same key and one lookup
             // decides the whole file: drop all rows on a match, otherwise skip the predicate.
             // `ProjectionMask::leaves(schema, [])` still yields a zero-column batch with the
             // correct row count.
@@ -221,7 +230,7 @@ impl ArrowReader {
                     let mut columns: Vec<Option<Vec<Option<Literal>>>> =
                         Vec::with_capacity(key_types.len());
                     for (i, key_type) in key_types.iter().enumerate() {
-                        // A column missing from this file; its value is in `constant_key`.
+                        // A column not read from this file; its value is in `constant_key`.
                         let Some(pos) = batch_positions[i] else {
                             columns.push(None);
                             continue;
@@ -422,13 +431,14 @@ impl ArrowReader {
     }
 }
 
-/// Returns the value each top-level field in `field_ids` reads as in a data file that does not
-/// store it, per the spec's column projection rules: the identity partition value, otherwise the
-/// field's `initial-default`. Fields with neither read as null and are left out. Nested fields are
-/// left out too, because a nested field also reads as null in any row where an ancestor struct is
-/// null.
-pub(super) fn missing_field_values(
+/// Returns the value of each top-level field in `field_ids` that has the same value in every row of
+/// the data file: its identity partition value or `initial-default`, as [`field_value`] decides.
+/// Fields that are read from the file, or read as null, are left out. Nested fields are left out
+/// too, because a nested field also reads as null in any row where an ancestor struct is null.
+pub(super) fn constant_field_values(
     field_ids: &HashSet<i32>,
+    leaves: &HashMap<i32, usize>,
+    id_source: FieldIdSource,
     schema: &Schema,
     partition_spec: Option<&PartitionSpec>,
     partition: Option<&Struct>,
@@ -447,12 +457,18 @@ pub(super) fn missing_field_values(
         if !field_ids.contains(&field.id) {
             continue;
         }
-        if let Some(datum) = partition_constants.get(&field.id) {
-            values.insert(field.id, datum.clone());
-            continue;
-        }
-        let Some(default) = &field.initial_default else {
-            continue;
+        let default = match field_value(
+            id_source,
+            leaves.get(&field.id),
+            partition_constants.get(&field.id),
+            field.initial_default.as_ref(),
+        ) {
+            FieldValue::Partition(datum) => {
+                values.insert(field.id, datum.clone());
+                continue;
+            }
+            FieldValue::InitialDefault(default) => default,
+            FieldValue::File(_) | FieldValue::Null => continue,
         };
         let (Type::Primitive(ty), Literal::Primitive(value)) = (&*field.field_type, default) else {
             return Err(Error::new(
@@ -3174,13 +3190,14 @@ mod tests {
 
         let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
         let table_schema = Schema::builder().build().unwrap();
-        let (_, columns) =
+        let (file_schema, columns) =
             resolve_parquet_file(&arrow_schema, &parquet_schema, &table_schema, None).unwrap();
 
         let result = ArrowReader::build_equality_delete_predicates(
             &[set],
             &parquet_schema,
             &columns,
+            file_schema.id_source,
             &table_schema,
             None,
             None,

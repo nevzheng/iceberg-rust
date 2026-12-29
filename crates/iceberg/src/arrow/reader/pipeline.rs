@@ -36,7 +36,7 @@ use parquet::arrow::{
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
 use super::field_ids::{FieldIdSource, resolve_parquet_file};
-use super::predicate_visitor::residual_for_missing_fields;
+use super::predicate_visitor::residual_for_constant_fields;
 use super::row_lineage::synthesize_row_id_column;
 use super::{ArrowFileReader, ArrowReader, ParquetReadOptions};
 use crate::arrow::build_partition_constant;
@@ -557,10 +557,11 @@ impl FileScanTaskReader {
             let predicate_field_ids = ArrowReader::predicate_field_ids(&predicate)?;
             // Apply the residual before the row filter and every pruning layer below, so they all
             // see the same predicate.
-            let predicate = residual_for_missing_fields(
+            let predicate = residual_for_constant_fields(
                 predicate,
                 &predicate_field_ids,
                 &columns.leaves,
+                file_schema.id_source,
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),
@@ -638,6 +639,7 @@ impl FileScanTaskReader {
                 &eq_delete_sets,
                 record_batch_stream_builder.parquet_schema(),
                 &columns,
+                file_schema.id_source,
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),

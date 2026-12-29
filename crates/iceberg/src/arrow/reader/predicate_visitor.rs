@@ -34,7 +34,8 @@ use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use parquet::schema::types::SchemaDescriptor;
 
-use super::row_filter::missing_field_values;
+use super::field_ids::FieldIdSource;
+use super::row_filter::constant_field_values;
 use crate::arrow::get_arrow_datum;
 use crate::error::{Result, invalid_data};
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
@@ -197,29 +198,30 @@ impl BoundPredicateVisitor for CollectFieldIdVisitor {
     }
 }
 
-/// Returns the residual of `predicate` for one data file: each leaf on a top-level field that is
-/// missing from the file becomes `AlwaysTrue` or `AlwaysFalse`, based on the value projection
-/// returns for that field. That value is the identity partition value, otherwise the field's
-/// `initial-default`, and every row of the file holds it. Leaves on missing fields with neither
-/// keep the null handling of the row filter and the page index evaluator. The resulting constants
+/// Returns the residual of `predicate` for one data file: each leaf on a top-level field that has
+/// the same value in every row of the file becomes `AlwaysTrue` or `AlwaysFalse` (see
+/// [`constant_field_values`]). Leaves on missing fields that read as null keep the null handling of the row filter and the page index evaluator. The resulting constants
 /// are folded out of `AND` and `OR`.
 ///
 /// Leaves on nested fields are kept, because a nested field also reads as null in any row where
 /// an ancestor struct is null.
-pub(super) fn residual_for_missing_fields(
+pub(super) fn residual_for_constant_fields(
     predicate: BoundPredicate,
     predicate_field_ids: &HashSet<i32>,
     field_id_map: &HashMap<i32, usize>,
+    id_source: FieldIdSource,
     schema: &Schema,
     partition_spec: Option<&PartitionSpec>,
     partition: Option<&Struct>,
 ) -> Result<BoundPredicate> {
-    let missing_field_ids: HashSet<i32> = predicate_field_ids
-        .iter()
-        .filter(|id| !field_id_map.contains_key(id))
-        .copied()
-        .collect();
-    let values = missing_field_values(&missing_field_ids, schema, partition_spec, partition)?;
+    let values = constant_field_values(
+        predicate_field_ids,
+        field_id_map,
+        id_source,
+        schema,
+        partition_spec,
+        partition,
+    )?;
     if values.is_empty() {
         return Ok(predicate);
     }
@@ -905,8 +907,10 @@ mod tests {
     use parquet::schema::types::SchemaDescriptor;
 
     use super::{
-        CollectFieldIdVisitor, PredicateConverter, constant_bool_array, residual_for_missing_fields,
+        CollectFieldIdVisitor, PredicateConverter, constant_bool_array,
+        residual_for_constant_fields,
     };
+    use crate::arrow::FieldIdSource;
     use crate::arrow::reader::projection::build_field_id_map;
     use crate::expr::visitors::bound_predicate_visitor::visit;
     use crate::expr::{Bind, BoundPredicate, Predicate, Reference};
@@ -1088,10 +1092,11 @@ mod tests {
             field_ids: HashSet::default(),
         };
         visit(&mut collector, &predicate).unwrap();
-        residual_for_missing_fields(
+        residual_for_constant_fields(
             predicate,
             &collector.field_ids(),
             &HashMap::from([(1, 0)]),
+            FieldIdSource::Embedded,
             schema,
             partition.map(|(spec, _)| spec),
             partition.map(|(_, data)| data),

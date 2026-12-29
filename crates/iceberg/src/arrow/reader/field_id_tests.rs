@@ -462,7 +462,6 @@ async fn test_partition_column_stored_in_a_file_with_ids_reads_from_the_file(
 /// First case of <https://github.com/apache/iceberg-rust/issues/4076>.
 #[rstest]
 #[tokio::test]
-#[ignore = "https://github.com/apache/iceberg-rust/issues/4075"]
 async fn test_partition_column_stored_in_a_file_without_ids_reads_as_the_partition_value(
     #[values(false, true)] with_name_mapping: bool,
 ) {
