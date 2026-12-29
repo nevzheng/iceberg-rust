@@ -55,6 +55,7 @@ impl ArrowReader {
     }
 
     /// Resolves the field-id-to-leaf-column-index map for a Parquet file
+    #[allow(dead_code)]
     pub(super) fn resolve_field_id_map(
         parquet_schema: &SchemaDescriptor,
         name_mapping: Option<&NameMapping>,

@@ -30,6 +30,7 @@ use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelectio
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::field_ids::ResolvedParquetColumns;
 use super::{ArrowReader, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
@@ -40,8 +41,8 @@ use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::page_index_evaluator::PageIndexEvaluator;
 use crate::expr::visitors::row_group_metrics_evaluator::RowGroupMetricsEvaluator;
 use crate::spec::{
-    Datum, Literal, NameMapping, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct,
-    Type, prune_columns,
+    Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct, Type,
+    prune_columns,
 };
 use crate::{Error, ErrorKind};
 
@@ -108,19 +109,15 @@ impl ArrowReader {
     pub(super) fn build_equality_delete_predicates(
         sets: &[Arc<EqDeleteSet>],
         parquet_schema: &SchemaDescriptor,
-        name_mapping: Option<&NameMapping>,
-        use_position_fallback: bool,
+        columns: &ResolvedParquetColumns,
         schema: &Schema,
         partition_spec: Option<&PartitionSpec>,
         partition: Option<&Struct>,
     ) -> Result<Vec<Box<dyn ArrowPredicate>>> {
-        let field_id_map =
-            Self::resolve_field_id_map(parquet_schema, name_mapping, use_position_fallback)?;
-
         let missing_field_ids: HashSet<i32> = sets
             .iter()
             .flat_map(|set| set.fields.iter().map(|(_, id, _)| *id))
-            .filter(|id| !field_id_map.contains_key(id))
+            .filter(|id| !columns.leaves.contains_key(id))
             .collect();
         let missing_values =
             missing_field_values(&missing_field_ids, schema, partition_spec, partition)?;
@@ -136,7 +133,7 @@ impl ArrowReader {
             let leaf_indices: Vec<Option<usize>> = set
                 .fields
                 .iter()
-                .map(|(_, id, _)| field_id_map.get(id).copied())
+                .map(|(_, id, _)| columns.leaves.get(id).copied())
                 .collect();
 
             // The probe reads each key column as a root column of the filter batch.
@@ -511,7 +508,7 @@ mod tests {
     use arrow_schema::extension::Uuid as UuidExtensionType;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
-    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
     use parquet::basic::Compression;
     use parquet::file::metadata::page_index::PageIndexProvider;
     use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
@@ -520,6 +517,7 @@ mod tests {
     use parquet::schema::types::SchemaDescriptor;
     use tempfile::TempDir;
 
+    use super::super::field_ids::resolve_parquet_file;
     use super::filter_schema;
     use crate::Runtime;
     use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteKeySet, EqDeleteSet};
@@ -3174,12 +3172,16 @@ mod tests {
             fields: vec![("s.f".to_string(), 3, Type::Primitive(PrimitiveType::Long))],
         });
 
+        let arrow_schema = Arc::new(parquet_to_arrow_schema(&parquet_schema, None).unwrap());
+        let table_schema = Schema::builder().build().unwrap();
+        let (_, columns) =
+            resolve_parquet_file(&arrow_schema, &parquet_schema, &table_schema, None).unwrap();
+
         let result = ArrowReader::build_equality_delete_predicates(
             &[set],
             &parquet_schema,
-            None,
-            false,
-            &Schema::builder().build().unwrap(),
+            &columns,
+            &table_schema,
             None,
             None,
         );

@@ -634,8 +634,7 @@ impl FileScanTaskReader {
             row_filter_predicates.extend(ArrowReader::build_equality_delete_predicates(
                 &eq_delete_sets,
                 record_batch_stream_builder.parquet_schema(),
-                task.name_mapping().map(Arc::as_ref),
-                use_position_fallback,
+                &columns,
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),
                 task.partition(),
