@@ -29,7 +29,10 @@ use arrow_cast::display::array_value_to_string;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+use parquet::data_type::Int32Type as ParquetInt32Type;
 use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
 use rstest::rstest;
 use tempfile::TempDir;
 
@@ -514,4 +517,69 @@ async fn test_list_whose_element_has_no_id_reads_as_null() {
     };
     file.assert_field_reads_as(A, ["1", "2"]).await;
     file.assert_field_reads_as(L, ["", ""]).await;
+}
+
+/// parquet-rs drops the element's ID from the Arrow schema of a two-level list
+/// (<https://github.com/apache/arrow-rs/issues/12832>), so only the Parquet schema has it.
+#[tokio::test]
+async fn test_read_two_level_list_with_embedded_ids() {
+    let message = "message schema {
+        optional group l (LIST) = 4 { repeated int32 array = 9; }
+        optional int32 a = 1;
+    }";
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("two_level.parquet");
+    let mut writer = SerializedFileWriter::new(
+        File::create(&path).unwrap(),
+        Arc::new(parse_message_type(message).unwrap()),
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .unwrap();
+    let mut row_group = writer.next_row_group().unwrap();
+    for (values, def_level, rep_levels) in [([7, 8], 2, Some([0, 0])), ([1, 2], 1, None)] {
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<ParquetInt32Type>()
+            .write_batch(
+                &values,
+                Some(&[def_level; 2]),
+                rep_levels.as_ref().map(|levels| &levels[..]),
+            )
+            .unwrap();
+        column.close().unwrap();
+    }
+    row_group.close().unwrap();
+    writer.close().unwrap();
+
+    let task = FileScanTask::builder()
+        .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+        .with_start(0)
+        .with_length(0)
+        .with_data_file_path(path.to_str().unwrap().to_string())
+        .with_data_file_format(DataFileFormat::Parquet)
+        .with_schema(table_schema())
+        .with_project_field_ids(vec![L, A])
+        .with_case_sensitive(true)
+        .build()
+        .unwrap();
+    let batches: Vec<RecordBatch> =
+        ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .build()
+            .read(Box::pin(futures::stream::iter([Ok(task)])))
+            .unwrap()
+            .stream()
+            .try_collect()
+            .await
+            .unwrap();
+
+    let columns: Vec<Vec<String>> = batches[0]
+        .columns()
+        .iter()
+        .map(|column| {
+            (0..column.len())
+                .map(|row| array_value_to_string(column, row).unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(columns, [["[7]", "[8]"], ["1", "2"]]);
 }

@@ -36,7 +36,6 @@ const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
 #[cfg(test)]
 mod field_id_tests;
-#[allow(dead_code)]
 mod field_ids;
 mod file_reader;
 mod options;
@@ -49,10 +48,6 @@ mod row_lineage;
 pub use file_reader::ArrowFileReader;
 pub use options::{ArrowReaderOptions, ParquetReadOptions};
 use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};
-use projection::{
-    add_fallback_field_ids_to_arrow_schema, apply_name_mapping_to_arrow_schema,
-    coerce_list_layouts, drop_two_level_list_element_ids, find_leaf_by_field_id,
-};
 
 /// Builder to create ArrowReader
 pub struct ArrowReaderBuilder {

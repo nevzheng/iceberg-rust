@@ -35,17 +35,12 @@ use parquet::arrow::{
 };
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
+use super::field_ids::{FieldIdSource, resolve_parquet_file};
 use super::predicate_visitor::residual_for_missing_fields;
-use super::projection::has_field_ids;
 use super::row_lineage::synthesize_row_id_column;
-use super::{
-    ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
-    apply_name_mapping_to_arrow_schema, coerce_list_layouts, drop_two_level_list_element_ids,
-    find_leaf_by_field_id,
-};
+use super::{ArrowFileReader, ArrowReader, ParquetReadOptions};
 use crate::arrow::build_partition_constant;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
-use crate::arrow::int96::coerce_int96_timestamps;
 use crate::arrow::record_batch_transformer::RecordBatchTransformerBuilder;
 use crate::arrow::scan_metrics::{CountingFileRead, ScanMetrics, ScanResult};
 use crate::encryption::StandardKeyMetadata;
@@ -221,18 +216,19 @@ impl FileScanTaskReader {
             .abort_on_drop();
         let (parquet_file_reader, arrow_metadata) = opening.await??;
 
-        // Check if Parquet file has embedded field IDs. The file has none only when no field
-        // at any depth carries one.
-        // Corresponds to Java's ParquetSchemaUtil.hasIds()
-        // https://github.com/apache/iceberg/blob/9203eaff9eb97fef9d1f5a3ef4460e8453adaed9/parquet/src/main/java/org/apache/iceberg/parquet/ParquetSchemaUtil.java#L281-L283
-        let missing_field_ids =
-            !has_field_ids(arrow_metadata.metadata().file_metadata().schema_descr());
-
-        // Position-based fallback applies only when the file has no embedded field IDs
-        // AND no name mapping is available. With a name mapping, field IDs are assigned
-        // to the Arrow schema below, and projection/predicate planning must use them
-        // (see #2403).
-        let use_position_fallback = missing_field_ids && task.name_mapping().is_none();
+        let (file_schema, columns) = resolve_parquet_file(
+            arrow_metadata.schema(),
+            arrow_metadata.parquet_schema(),
+            task.schema(),
+            task.name_mapping().map(Arc::as_ref),
+        )?;
+        let use_position_fallback = file_schema.id_source == FieldIdSource::Position;
+        // The table metadata columns are only recognized by embedded IDs.
+        let embedded_leaf = |field_id: i32| {
+            (file_schema.id_source == FieldIdSource::Embedded)
+                .then(|| columns.leaves.get(&field_id).copied())
+                .flatten()
+        };
 
         let project_pos = task.project_field_ids().contains(&RESERVED_FIELD_ID_POS);
         let project_row_id = task.project_field_ids().contains(&RESERVED_FIELD_ID_ROW_ID);
@@ -251,20 +247,15 @@ impl FileScanTaskReader {
 
         let install_row_number = need_row_number || no_data_columns_projected;
 
-        let (arrow_metadata, name_mapped_schema) = Self::configure_arrow_reader_metadata(
+        let arrow_metadata = Self::configure_arrow_reader_metadata(
             arrow_metadata,
-            &task,
-            missing_field_ids,
+            &columns.reader_schema,
             install_row_number,
         )?;
 
         // Build the stream reader, reusing the already-opened file reader
         let mut record_batch_stream_builder =
             ParquetRecordBatchStreamBuilder::new_with_metadata(parquet_file_reader, arrow_metadata);
-        // Columns are resolved by the field IDs of this schema. It differs from the reader's
-        // schema only by the IDs on two-level list elements, which parquet-rs cannot carry.
-        let field_id_schema =
-            name_mapped_schema.unwrap_or_else(|| Arc::clone(record_batch_stream_builder.schema()));
 
         // Whether the file physically carries the `_last_updated_sequence_number` column
         // (some engines, e.g. Iceberg Java on rewrite, write it per-row), resolved by its
@@ -274,15 +265,10 @@ impl FileScanTaskReader {
             .contains(&RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER);
 
         // Parquet leaf index of the physically-stored column, resolved by its embedded
-        // reserved field id. `find_leaf_by_field_id` tolerates id-less leaves (e.g. a
-        // Variant column's internal metadata/value leaves, which the spec requires to have
-        // no id), so an unprojected variant alongside a metadata column with correct ID does
-        // not hide it.
+        // reserved field id. Leaves without an id (e.g. a Variant column's internal
+        // metadata/value leaves, which the spec requires to have no id) don't hide it.
         let phys_last_updated_seq_leaf = if project_last_updated_seq {
-            find_leaf_by_field_id(
-                record_batch_stream_builder.parquet_schema(),
-                RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
-            )
+            embedded_leaf(RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER)
         } else {
             None
         };
@@ -305,10 +291,7 @@ impl FileScanTaskReader {
             .filter(|_| task.first_row_id().is_some() && task.data_sequence_number().is_some());
 
         let phys_row_id_leaf = if project_row_id {
-            find_leaf_by_field_id(
-                record_batch_stream_builder.parquet_schema(),
-                RESERVED_FIELD_ID_ROW_ID,
-            )
+            embedded_leaf(RESERVED_FIELD_ID_ROW_ID)
         } else {
             None
         };
@@ -347,7 +330,7 @@ impl FileScanTaskReader {
             &project_field_ids_without_metadata,
             task.schema(),
             record_batch_stream_builder.parquet_schema(),
-            &field_id_schema,
+            &file_schema.schema,
             task.name_mapping().map(Arc::as_ref),
             use_position_fallback, // Whether to use position-based (true) or field-ID-based (false) projection
         )?;
@@ -723,59 +706,18 @@ impl FileScanTaskReader {
         Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
     }
 
-    /// Applies all task-specific schema and virtual-column options, rebuilding the
-    /// Arrow reader metadata at most once.
+    /// Applies the resolved schema and the virtual columns, rebuilding the Arrow reader metadata
+    /// at most once.
     fn configure_arrow_reader_metadata(
         arrow_metadata: ArrowReaderMetadata,
-        task: &FileScanTask,
-        missing_field_ids: bool,
+        reader_schema: &ArrowSchemaRef,
         install_row_number: bool,
-    ) -> Result<(ArrowReaderMetadata, Option<ArrowSchemaRef>)> {
-        // Schema resolution follows the Iceberg Column Projection rule:
-        // "Columns in Iceberg data files are selected by field id."
-        // https://iceberg.apache.org/spec/#column-projection
-        //
-        // This mirrors Java's ReadConf strategy: use embedded IDs with pruneColumns();
-        // otherwise, use applyNameMapping() followed by pruneColumns() when configured, or
-        // addFallbackIds() followed by pruneColumnsFallback() for position-based fallback.
-        // The fast path returns early without materializing an owned schema.
-        //
-        // Rewrite fixed-size lists and list views to lists first, so everything below,
-        // including the emitted batches, sees `List` or `LargeList`.
-        let coerced_lists = coerce_list_layouts(arrow_metadata.schema());
-        let file_schema = coerced_lists.as_ref().unwrap_or(arrow_metadata.schema());
-        // The name-mapped schema, when parquet-rs is given one with fewer field IDs.
-        let mut name_mapped_schema = None;
-        let arrow_schema = if missing_field_ids {
-            let schema = if let Some(name_mapping) = task.name_mapping() {
-                apply_name_mapping_to_arrow_schema(Arc::clone(file_schema), name_mapping)?
-            } else {
-                add_fallback_field_ids_to_arrow_schema(file_schema)
-            };
-            // Coerce INT96 timestamp columns before building the stream reader to avoid
-            // i64 overflow in arrow-rs. Apply this after assigning any missing field IDs
-            // so the final schema contains both changes.
-            let schema =
-                coerce_int96_timestamps(&schema, task.schema(), arrow_metadata.parquet_schema())?
-                    .unwrap_or(schema);
-            match drop_two_level_list_element_ids(&schema, arrow_metadata.parquet_schema()) {
-                Some(reader_schema) => {
-                    name_mapped_schema = Some(schema);
-                    reader_schema
-                }
-                None => schema,
-            }
-        } else if let Some(coerced) =
-            coerce_int96_timestamps(file_schema, task.schema(), arrow_metadata.parquet_schema())?
-        {
-            coerced
-        } else if coerced_lists.is_some() || install_row_number {
-            Arc::clone(file_schema)
-        } else {
-            return Ok((arrow_metadata, None));
-        };
+    ) -> Result<ArrowReaderMetadata> {
+        if !install_row_number && Arc::ptr_eq(reader_schema, arrow_metadata.schema()) {
+            return Ok(arrow_metadata);
+        }
 
-        let mut options = ArrowReaderOptions::new().with_schema(Arc::clone(&arrow_schema));
+        let mut options = ArrowReaderOptions::new().with_schema(Arc::clone(reader_schema));
         if install_row_number {
             let row_number_field = Arc::new(
                 Field::new(RESERVED_COL_NAME_POS, DataType::Int64, false)
@@ -788,19 +730,16 @@ impl FileScanTaskReader {
             options = options.with_virtual_columns(vec![row_number_field])?;
         }
 
-        ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options)
-            .map(|metadata| (metadata, name_mapped_schema))
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    format!(
-                        "Failed to create ArrowReaderMetadata with the configured reader options \
-                         (missing_field_ids: {missing_field_ids}, \
-                          install_row_number: {install_row_number}, schema: {arrow_schema})"
-                    ),
-                )
-                .with_source(e)
-            })
+        ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options).map_err(|e| {
+            Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "Failed to create ArrowReaderMetadata with the configured reader options \
+                     (install_row_number: {install_row_number}, schema: {reader_schema})"
+                ),
+            )
+            .with_source(e)
+        })
     }
 
     /// Reads bloom filters for relevant columns and evaluates the predicate
