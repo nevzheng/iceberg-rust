@@ -36,8 +36,8 @@ use super::projection::{
 use crate::arrow::int96::coerce_int96_timestamps;
 use crate::error::{Result, invalid_data};
 use crate::spec::{
-    LIST_FIELD_NAME, MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, MappedField, NameMapping, Schema,
-    Type,
+    Datum, LIST_FIELD_NAME, Literal, MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, MappedField,
+    NameMapping, Schema, Type,
 };
 
 /// Where the field IDs of a data file come from. One source applies to the whole file.
@@ -59,6 +59,45 @@ impl FieldIdSource {
             Some(_) => Self::NameMapping,
             None => Self::Position,
         }
+    }
+}
+
+/// Where the values of one field come from in one data file.
+#[derive(Debug, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum FieldValue<'a, C> {
+    /// Every row has the file's identity partition value.
+    Partition(&'a Datum),
+    /// The values are read from this column of the file.
+    File(C),
+    /// Every row has the field's `initial-default`.
+    InitialDefault(&'a Literal),
+    /// Every row is null.
+    Null,
+}
+
+/// Decides where a field's values come from, following the spec's
+/// [column projection rules](https://iceberg.apache.org/spec/#column-projection).
+///
+/// In a file without IDs, the partition value replaces a column that the file stores, because the
+/// name mapping and positions only come after it in those rules. In a file with IDs, a stored
+/// column is read. `stored` is the file's column with the field's resolved ID, in whatever form the
+/// caller finds columns.
+#[allow(dead_code)]
+pub(crate) fn field_value<'a, C>(
+    id_source: FieldIdSource,
+    stored: Option<C>,
+    partition_value: Option<&'a Datum>,
+    initial_default: Option<&'a Literal>,
+) -> FieldValue<'a, C> {
+    match (stored, partition_value, initial_default) {
+        (Some(column), None, _) => FieldValue::File(column),
+        (Some(column), Some(_), _) if id_source == FieldIdSource::Embedded => {
+            FieldValue::File(column)
+        }
+        (_, Some(value), _) => FieldValue::Partition(value),
+        (None, None, Some(default)) => FieldValue::InitialDefault(default),
+        (None, None, None) => FieldValue::Null,
     }
 }
 
@@ -654,5 +693,54 @@ mod tests {
         .unwrap();
 
         assert_eq!(columns.leaves, HashMap::from([(2, 0), (3, 1)]));
+    }
+
+    #[rstest]
+    #[case::partition_over_all(
+        FieldIdSource::Embedded, None, Some(7), Some(42), FieldValue::Partition(&Datum::int(7))
+    )]
+    #[case::stored_in_a_file_with_ids(
+        FieldIdSource::Embedded,
+        Some(0),
+        Some(7),
+        Some(42),
+        FieldValue::File(0)
+    )]
+    #[case::stored_in_a_name_mapped_file(
+        FieldIdSource::NameMapping, Some(0), Some(7), Some(42), FieldValue::Partition(&Datum::int(7))
+    )]
+    #[case::stored_in_a_file_read_by_position(
+        FieldIdSource::Position, Some(0), Some(7), Some(42), FieldValue::Partition(&Datum::int(7))
+    )]
+    #[case::stored_without_partition_value(
+        FieldIdSource::NameMapping,
+        Some(0),
+        None,
+        Some(42),
+        FieldValue::File(0)
+    )]
+    #[case::initial_default(
+        FieldIdSource::NameMapping, None, None, Some(42),
+        FieldValue::InitialDefault(&Literal::int(42))
+    )]
+    #[case::null(FieldIdSource::Embedded, None, None, None, FieldValue::Null)]
+    fn test_field_value(
+        #[case] id_source: FieldIdSource,
+        #[case] stored: Option<usize>,
+        #[case] partition_value: Option<i32>,
+        #[case] initial_default: Option<i32>,
+        #[case] expected: FieldValue<'_, usize>,
+    ) {
+        let partition_value = partition_value.map(Datum::int);
+        let initial_default = initial_default.map(Literal::int);
+        assert_eq!(
+            field_value(
+                id_source,
+                stored,
+                partition_value.as_ref(),
+                initial_default.as_ref()
+            ),
+            expected
+        );
     }
 }
